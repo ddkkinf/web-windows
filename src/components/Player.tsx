@@ -102,8 +102,9 @@ import { downloadDriveFileBytes } from "../sources/google-drive/api";
 import { ensureValidAccessToken } from "../sources/google-drive/auth";
 import {
   DRIVE_ASYNC_DISK_CHUNK_SIZE,
-  attachDriveAsyncDiskHooks,
+  DriveDiskStreamMeta,
   checkDriveGameSnapshotFreshness,
+  installDriveDiskXhrBridge,
   loadDriveGameSnapshot,
   loadDriveOsSnapshot,
   readDriveGameFolderFiles,
@@ -250,6 +251,8 @@ export function Player({ session, onExit }: PlayerProps) {
   const [progressPct, setProgressPct] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [autoExitBanner, setAutoExitBanner] = useState<string | null>(null);
+  const [driveStreamBadge, setDriveStreamBadge] = useState<string | null>(null);
+  const driveStreamIdleTimerRef = useRef<number | null>(null);
 
   const [menuOpen, setMenuOpen] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -436,7 +439,7 @@ export function Player({ session, onExit }: PlayerProps) {
           throw new Error("가상 머신 화면 컨테이너를 초기화할 수 없습니다.");
         }
 
-        const driveDiskVersions = new Map<string, string>();
+        const driveDiskMeta = new Map<string, DriveDiskStreamMeta>();
         if (game?.sourceType === "google-drive" || osImage?.sourceType === "google-drive") {
           setStatusMessage("☁️ Google Drive 인증 토큰 확인 중...");
           await ensureValidAccessToken(15 * 60_000);
@@ -470,10 +473,12 @@ export function Player({ session, onExit }: PlayerProps) {
             game.standaloneDiskDriveFileId &&
             game.standaloneDiskSize
           ) {
-            driveDiskVersions.set(
-              game.standaloneDiskDriveFileId,
-              game.standaloneDiskDriveMd5 || game.standaloneDiskDriveModifiedTime || "v1",
-            );
+            driveDiskMeta.set(game.standaloneDiskDriveFileId, {
+              versionTag:
+                game.standaloneDiskDriveMd5 || game.standaloneDiskDriveModifiedTime || "v1",
+              size: game.standaloneDiskSize,
+              chunkSize: DRIVE_ASYNC_DISK_CHUNK_SIZE,
+            });
             options.hda = {
               url: `gdrive-disk://${game.standaloneDiskDriveFileId}`,
               async: true,
@@ -515,10 +520,11 @@ export function Player({ session, onExit }: PlayerProps) {
               const fdaBytes = await downloadDriveFileBytes(osImage.driveFileId);
               osV86Image = { buffer: fdaBytes.buffer };
             } else {
-              driveDiskVersions.set(
-                osImage.driveFileId,
-                osImage.driveMd5 || osImage.driveModifiedTime || "v1",
-              );
+              driveDiskMeta.set(osImage.driveFileId, {
+                versionTag: osImage.driveMd5 || osImage.driveModifiedTime || "v1",
+                size: osImage.size,
+                chunkSize: DRIVE_ASYNC_DISK_CHUNK_SIZE,
+              });
               osV86Image = {
                 url: `gdrive-disk://${osImage.driveFileId}`,
                 async: true,
@@ -743,10 +749,11 @@ export function Player({ session, onExit }: PlayerProps) {
             game.cdromDriveFileId &&
             game.cdromSize
           ) {
-            driveDiskVersions.set(
-              game.cdromDriveFileId,
-              game.cdromDriveMd5 || game.cdromDriveModifiedTime || "v1",
-            );
+            driveDiskMeta.set(game.cdromDriveFileId, {
+              versionTag: game.cdromDriveMd5 || game.cdromDriveModifiedTime || "v1",
+              size: game.cdromSize,
+              chunkSize: DRIVE_ASYNC_DISK_CHUNK_SIZE,
+            });
             options.cdrom = {
               url: `gdrive-disk://${game.cdromDriveFileId}`,
               async: true,
@@ -792,6 +799,28 @@ export function Player({ session, onExit }: PlayerProps) {
             : "x86 WebAssembly CPU 및 BIOS 초기화 중...",
         );
         setProgressPct(85);
+
+        // Install Google Drive HTTP Range XHR bridge BEFORE `new V86(options)` so v86's pre-init
+        // `hda.get_and_cache(0, 512)` on cold/fresh-save boots resolves immediately instead of hanging.
+        if (driveDiskMeta.size > 0) {
+          driveDiskCleanupRef.current = installDriveDiskXhrBridge(driveDiskMeta, (activity) => {
+            if (cancelled) return;
+            if (driveStreamIdleTimerRef.current) {
+              window.clearTimeout(driveStreamIdleTimerRef.current);
+              driveStreamIdleTimerRef.current = null;
+            }
+            if (activity.activeRequests > 0 || activity.totalBytesDownloaded > 0) {
+              setDriveStreamBadge(
+                `☁️ Drive 디스크 로딩 중... (${formatBytes(activity.totalBytesDownloaded)})`,
+              );
+              if (activity.activeRequests === 0) {
+                driveStreamIdleTimerRef.current = window.setTimeout(() => {
+                  if (!cancelled) setDriveStreamBadge(null);
+                }, 1200);
+              }
+            }
+          });
+        }
 
         instance = new V86(options);
         emulatorRef.current = instance;
@@ -879,10 +908,6 @@ export function Player({ session, onExit }: PlayerProps) {
 
         instance.add_listener("emulator-ready", () => {
           if (cancelled) return;
-          // Attach Google Drive async HTTP Range disk streaming hook BEFORE restore_state / guest disk reads
-          if (driveDiskVersions.size > 0) {
-            driveDiskCleanupRef.current = attachDriveAsyncDiskHooks(instance, driveDiskVersions);
-          }
 
           setProgressPct(100);
           setBootPhase("running");
@@ -968,6 +993,7 @@ export function Player({ session, onExit }: PlayerProps) {
       if (diskLedTimerRef.current) window.clearTimeout(diskLedTimerRef.current);
       if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
       if (autoExitTimerRef.current) window.clearTimeout(autoExitTimerRef.current);
+      if (driveStreamIdleTimerRef.current) window.clearTimeout(driveStreamIdleTimerRef.current);
       if (virtualCdAudioRef.current) {
         virtualCdAudioRef.current.destroy();
         virtualCdAudioRef.current = null;
@@ -1954,6 +1980,14 @@ export function Player({ session, onExit }: PlayerProps) {
                 런처로 돌아가기
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Live Google Drive Disk Streaming Indicator */}
+        {bootPhase === "running" && driveStreamBadge && (
+          <div class="absolute top-3 left-3 z-20 px-3 py-1.5 rounded-lg bg-gray-900/90 border border-sky-500/40 backdrop-blur text-[11px] font-mono text-sky-300 shadow-lg flex items-center gap-2 pointer-events-none">
+            <span class="w-2 h-2 rounded-full bg-sky-400 animate-ping" />
+            <span>{driveStreamBadge}</span>
           </div>
         )}
 

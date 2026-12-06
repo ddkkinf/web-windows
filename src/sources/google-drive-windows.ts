@@ -41,7 +41,7 @@ import {
 } from "./google-drive/cache";
 
 export const GOOGLE_DRIVE_ROOT_FOLDER_NAME = "Web-Windows";
-export const DRIVE_ASYNC_DISK_CHUNK_SIZE = 256 * 1024; // 256 KiB fixed chunks for v86 Range streaming
+export const DRIVE_ASYNC_DISK_CHUNK_SIZE = 512 * 1024; // 512 KiB fixed chunks for fast v86 Range streaming
 
 const DRIVE_CATALOG_STORAGE_KEY = "web-windows-gdrive-catalog";
 const ALLOWED_HIDDEN_UPLOAD_DIRS = new Set([".state", ".states", ".cdaudio"]);
@@ -667,6 +667,264 @@ export async function scanGoogleDriveWindows(): Promise<CachedGoogleDriveWindows
 // v86 Async HTTP Range Disk Streaming directly from Google Drive + IDB cache
 // ---------------------------------------------------------------------------
 
+export interface DriveDiskStreamMeta {
+  versionTag: string;
+  size: number;
+  chunkSize?: number;
+}
+
+export interface DriveDiskStreamActivity {
+  activeRequests: number;
+  totalBytesDownloaded: number;
+}
+
+interface ActiveDriveXhrBridge {
+  disks: Map<string, DriveDiskStreamMeta>;
+  inFlightChunks: Map<string, Promise<Uint8Array>>;
+  totalBytesDownloaded: number;
+  activeRequests: number;
+  onActivity?: (activity: DriveDiskStreamActivity) => void;
+}
+
+interface VirtualDriveXhrState {
+  fileId: string;
+  rangeStart: number;
+  rangeEnd: number;
+  hasRange: boolean;
+  abortController: AbortController;
+  readyState: number;
+  status: number;
+  response: ArrayBuffer | null;
+}
+
+let currentDriveXhrBridge: ActiveDriveXhrBridge | null = null;
+let xhrBridgePatched = false;
+const virtualDriveXhrMap = new WeakMap<XMLHttpRequest, VirtualDriveXhrState>();
+
+function ensureDriveXhrBridgePatched(): void {
+  if (xhrBridgePatched || typeof window === "undefined" || typeof XMLHttpRequest === "undefined") {
+    return;
+  }
+  xhrBridgePatched = true;
+
+  const proto = XMLHttpRequest.prototype;
+  const origOpen = proto.open;
+  const origSetRequestHeader = proto.setRequestHeader;
+  const origSend = proto.send;
+  const origAbort = proto.abort;
+
+  proto.open = function patchedDriveOpen(
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    asyncFlag?: boolean,
+    username?: string | null,
+    password?: string | null,
+  ) {
+    const urlStr = typeof url === "string" ? url : url.toString();
+    if (urlStr.startsWith("gdrive-disk://")) {
+      const fileId = urlStr.slice("gdrive-disk://".length);
+      const state: VirtualDriveXhrState = {
+        fileId,
+        rangeStart: 0,
+        rangeEnd: -1,
+        hasRange: false,
+        abortController: new AbortController(),
+        readyState: 1,
+        status: 0,
+        response: null,
+      };
+      virtualDriveXhrMap.set(this, state);
+      Object.defineProperties(this, {
+        readyState: { get: () => state.readyState, configurable: true },
+        status: { get: () => state.status, configurable: true },
+        response: { get: () => state.response, configurable: true },
+        getResponseHeader: {
+          value: () => null,
+          configurable: true,
+        },
+      });
+      return;
+    }
+    return origOpen.call(this, method, url as string, asyncFlag ?? true, username, password);
+  };
+
+  proto.setRequestHeader = function patchedDriveSetHeader(
+    this: XMLHttpRequest,
+    name: string,
+    value: string,
+  ) {
+    const state = virtualDriveXhrMap.get(this);
+    if (state) {
+      if (name.toLowerCase() === "range") {
+        const match = /^bytes=(\d+)-(\d+)$/i.exec(value.trim());
+        if (match) {
+          state.rangeStart = Number(match[1]);
+          state.rangeEnd = Number(match[2]);
+          state.hasRange = true;
+        }
+      }
+      return;
+    }
+    return origSetRequestHeader.call(this, name, value);
+  };
+
+  proto.abort = function patchedDriveAbort(this: XMLHttpRequest) {
+    const state = virtualDriveXhrMap.get(this);
+    if (state) {
+      state.abortController.abort();
+      return;
+    }
+    return origAbort.call(this);
+  };
+
+  proto.send = function patchedDriveSend(
+    this: XMLHttpRequest,
+    body?: Document | XMLHttpRequestBodyInit | null,
+  ) {
+    const state = virtualDriveXhrMap.get(this);
+    if (!state) {
+      return origSend.call(this, body);
+    }
+
+    const bridge = currentDriveXhrBridge;
+    const meta = bridge?.disks.get(state.fileId);
+    if (!bridge || !meta) {
+      state.readyState = 4;
+      state.status = 404;
+      this.onerror?.(new ProgressEvent("error") as any);
+      return;
+    }
+
+    const totalSize = meta.size;
+    const chunkSize = meta.chunkSize || DRIVE_ASYNC_DISK_CHUNK_SIZE;
+    const reqStart = state.hasRange ? Math.max(0, state.rangeStart) : 0;
+    const reqEndInclusive = state.hasRange
+      ? Math.min(totalSize - 1, state.rangeEnd)
+      : totalSize - 1;
+    const reqLen = Math.max(0, reqEndInclusive - reqStart + 1);
+
+    const fetchChunk = (
+      chunkStart: number,
+      signal?: AbortSignal,
+      isPrefetch = false,
+    ): Promise<Uint8Array> => {
+      const actualLen = Math.min(chunkSize, Math.max(0, totalSize - chunkStart));
+      if (actualLen <= 0) return Promise.resolve(new Uint8Array(0));
+      const inflightKey = `${state.fileId}:${chunkStart}`;
+      const existing = bridge.inFlightChunks.get(inflightKey);
+      if (existing) return existing;
+
+      const promise = (async () => {
+        const cached = await getCachedDriveChunk(state.fileId, meta.versionTag, chunkStart);
+        if (cached && cached.byteLength === actualLen) {
+          return cached;
+        }
+        bridge.activeRequests += 1;
+        bridge.onActivity?.({
+          activeRequests: bridge.activeRequests,
+          totalBytesDownloaded: bridge.totalBytesDownloaded,
+        });
+        try {
+          const fetched = await downloadDriveFileRange(
+            state.fileId,
+            chunkStart,
+            actualLen,
+            signal,
+          );
+          bridge.totalBytesDownloaded += fetched.byteLength;
+          void putCachedDriveChunk(state.fileId, meta.versionTag, chunkStart, fetched);
+          return fetched;
+        } finally {
+          bridge.activeRequests = Math.max(0, bridge.activeRequests - 1);
+          bridge.onActivity?.({
+            activeRequests: bridge.activeRequests,
+            totalBytesDownloaded: bridge.totalBytesDownloaded,
+          });
+        }
+      })()
+        .catch((err) => {
+          if (isPrefetch) return new Uint8Array(0);
+          throw err;
+        })
+        .finally(() => {
+          bridge.inFlightChunks.delete(inflightKey);
+        });
+
+      bridge.inFlightChunks.set(inflightKey, promise);
+      return promise;
+    };
+
+    const firstChunkStart = reqStart - (reqStart % chunkSize);
+    const lastByteExclusive = reqStart + reqLen;
+    const chunkStarts: number[] = [];
+    for (let pos = firstChunkStart; pos < lastByteExclusive; pos += chunkSize) {
+      chunkStarts.push(pos);
+    }
+
+    Promise.all(chunkStarts.map((cs) => fetchChunk(cs, state.abortController.signal)))
+      .then((chunks) => {
+        if (state.abortController.signal.aborted) return;
+
+        // Speculative 1-chunk read-ahead so sequential Windows 98 boot reads overlap network & CPU
+        const lastChunkStart = chunkStarts[chunkStarts.length - 1];
+        if (lastChunkStart !== undefined && lastChunkStart + chunkSize < totalSize) {
+          void fetchChunk(lastChunkStart + chunkSize, undefined, true);
+        }
+
+        const mergedLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+        const merged = new Uint8Array(mergedLen);
+        let cursor = 0;
+        for (const c of chunks) {
+          merged.set(c, cursor);
+          cursor += c.byteLength;
+        }
+        const relStart = reqStart - firstChunkStart;
+        const exactSlice = merged.slice(relStart, relStart + reqLen);
+
+        state.readyState = 4;
+        state.status = state.hasRange ? 206 : 200;
+        state.response = exactSlice.buffer;
+        this.onreadystatechange?.(new Event("readystatechange") as any);
+        this.onload?.(new ProgressEvent("load") as any);
+      })
+      .catch((err) => {
+        if (state.abortController.signal.aborted) return;
+        console.error("[DriveAsyncDisk] Range read failed:", err);
+        // Deliver zeros instead of looping forever if a transient read fails
+        state.readyState = 4;
+        state.status = state.hasRange ? 206 : 200;
+        state.response = new ArrayBuffer(reqLen);
+        this.onreadystatechange?.(new Event("readystatechange") as any);
+        this.onload?.(new ProgressEvent("load") as any);
+      });
+  };
+}
+
+/**
+ * Install the Google Drive HTTP Range XHR bridge BEFORE instantiating `new V86(options)` so that
+ * v86's pre-init `hda.get_and_cache(0, 512)` (used on cold/fresh-save boots) succeeds immediately.
+ */
+export function installDriveDiskXhrBridge(
+  disks: Map<string, DriveDiskStreamMeta>,
+  onActivity?: (activity: DriveDiskStreamActivity) => void,
+): () => void {
+  ensureDriveXhrBridgePatched();
+  const bridge: ActiveDriveXhrBridge = {
+    disks,
+    inFlightChunks: new Map(),
+    totalBytesDownloaded: 0,
+    activeRequests: 0,
+    onActivity,
+  };
+  currentDriveXhrBridge = bridge;
+  return () => {
+    if (currentDriveXhrBridge === bridge) {
+      currentDriveXhrBridge = null;
+    }
+  };
+}
+
 function ensureDiskPrototypeHooked(buf: any): boolean {
   const proto = Object.getPrototypeOf(buf);
   if (!proto || typeof proto.get !== "function") return false;
@@ -691,13 +949,16 @@ function ensureDiskPrototypeHooked(buf: any): boolean {
 }
 
 /**
- * Attach an authenticated Google Drive HTTP Range reader with 256 KiB IndexedDB chunk caching
- * onto any v86 AsyncXHRBuffer whose URL begins with `gdrive-disk://<fileId>`.
+ * Legacy helper retained for compatibility; Range reads are now served automatically by
+ * `installDriveDiskXhrBridge` before `new V86()`.
  */
 export function attachDriveAsyncDiskHooks(
   emulator: any,
   versionTagsByFileId: Map<string, string>,
 ): () => void {
+  if (currentDriveXhrBridge) {
+    return () => {};
+  }
   const hookedBuffers: object[] = [];
   const ide = emulator?.v86?.cpu?.devices?.ide;
   const candidates = [
@@ -771,7 +1032,6 @@ export function attachDriveAsyncDiskHooks(
         })
         .catch((err) => {
           console.error("[DriveAsyncDisk] Range read failed:", err);
-          // Fallback to zeros to prevent hanging v86 callback chain permanently
           cb(new Uint8Array(len));
         });
     });
