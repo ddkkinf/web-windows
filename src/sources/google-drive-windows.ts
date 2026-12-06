@@ -13,6 +13,7 @@ import {
   DriveTreeEntry,
   copyDriveFile,
   createDriveFolder,
+  deleteDriveFile,
   downloadDriveFileBytes,
   downloadDriveFileRange,
   ensureDriveFolderPath,
@@ -33,6 +34,7 @@ import {
   signOutGoogle,
 } from "./google-drive/auth";
 import {
+  deleteCachedDriveFile,
   getCachedDriveChunk,
   getCachedDriveFile,
   getCachedDriveScopeFiles,
@@ -1228,13 +1230,125 @@ export async function writeDriveGameFile(
 export async function resetDriveGameFiles(game: WindowsGameConfig): Promise<void> {
   const folderId = await resolveDriveGameFolderId(game);
   const backupRoot = await findDriveFolderByName(".initial-backup", folderId);
-  if (!backupRoot) {
-    throw new Error("Google Drive에 초기 백업(.initial-backup) 폴더가 없습니다.");
+  if (backupRoot) {
+    const backups = await listDriveFolderTreeRecursive(backupRoot.id);
+    for (const item of backups) {
+      const bytes = await downloadDriveFileBytes(item.file.id);
+      await writeDriveGameFile(game, item.relPath, bytes);
+    }
   }
-  const backups = await listDriveFolderTreeRecursive(backupRoot.id);
-  for (const item of backups) {
-    const bytes = await downloadDriveFileBytes(item.file.id);
-    await writeDriveGameFile(game, item.relPath, bytes);
+  await deleteDriveGameSaveState(game);
+}
+
+const DRIVE_LIVE_SAVE_STATE_NAME = "save.v86state.gz";
+
+/**
+ * Load the latest compact delta-gzipped live save snapshot (`.state/save.v86state.gz`)
+ * from Google Drive (checking live Drive metadata so Device B always gets Device A's latest save,
+ * while hitting IndexedDB cache with 0ms download on the same device).
+ */
+export async function loadDriveGameSaveState(
+  game: WindowsGameConfig,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<ArrayBuffer | null> {
+  try {
+    await ensureValidAccessToken(15 * 60_000);
+    const folderId = await resolveDriveGameFolderId(game);
+    const stateDir = await findDriveFolderByName(".state", folderId);
+    if (!stateDir) return null;
+
+    const stateChildren = await listDriveChildren(stateDir.id);
+    // Also refresh base quick.v86state metadata while we have .state/ children
+    const baseSnap = stateChildren.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === "quick.v86state",
+    );
+    if (baseSnap) {
+      game.hasSnapshot = true;
+      game.snapshotDriveFileId = baseSnap.id;
+      game.snapshotMd5 = baseSnap.md5Checksum;
+      game.snapshotModifiedTime = baseSnap.modifiedTime;
+      game.snapshotSize = Number(baseSnap.size) || game.snapshotSize;
+    }
+
+    const saveFile = stateChildren.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_LIVE_SAVE_STATE_NAME,
+    );
+    if (!saveFile) return null;
+
+    const scopeId = `snap:game:${game.id}`;
+    const cached = await getCachedDriveFile(scopeId, DRIVE_LIVE_SAVE_STATE_NAME);
+    if (cached && isCacheFresh(cached, saveFile)) {
+      onProgress?.(cached.bytes.byteLength, cached.bytes.byteLength);
+      return cached.bytes.slice().buffer;
+    }
+
+    const bytes = await downloadDriveFileBytes(saveFile.id, onProgress);
+    await putCachedDriveFile({
+      scopeId,
+      relPath: DRIVE_LIVE_SAVE_STATE_NAME,
+      fileId: saveFile.id,
+      md5Checksum: saveFile.md5Checksum,
+      modifiedTime: saveFile.modifiedTime,
+      size: bytes.byteLength,
+      bytes,
+    });
+    return bytes.buffer as ArrayBuffer;
+  } catch (err) {
+    console.warn("[Drive] Failed to load save.v86state.gz:", err);
+    return null;
+  }
+}
+
+export async function saveDriveGameSaveState(
+  game: WindowsGameConfig,
+  bytes: Uint8Array,
+  onProgress?: (loaded: number, total: number) => void,
+): Promise<DriveFileMeta> {
+  await ensureValidAccessToken(15 * 60_000);
+  const folderId = await resolveDriveGameFolderId(game);
+  const stateDir = await findOrCreateDriveFolder(".state", folderId);
+  const children = await listDriveChildren(stateDir.id);
+  const existing = children.find(
+    (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_LIVE_SAVE_STATE_NAME,
+  );
+  const meta = existing
+    ? await updateDriveFileBytes(existing.id, bytes, "application/gzip", onProgress)
+    : await uploadNewDriveFile(
+        stateDir.id,
+        DRIVE_LIVE_SAVE_STATE_NAME,
+        bytes,
+        "application/gzip",
+        onProgress,
+      );
+
+  await putCachedDriveFile({
+    scopeId: `snap:game:${game.id}`,
+    relPath: DRIVE_LIVE_SAVE_STATE_NAME,
+    fileId: meta.id,
+    md5Checksum: meta.md5Checksum,
+    modifiedTime: meta.modifiedTime,
+    size: bytes.byteLength,
+    bytes: new Uint8Array(bytes),
+  });
+  return meta;
+}
+
+export async function deleteDriveGameSaveState(game: WindowsGameConfig): Promise<void> {
+  try {
+    const folderId = await resolveDriveGameFolderId(game);
+    const stateDir = await findDriveFolderByName(".state", folderId);
+    if (stateDir) {
+      const children = await listDriveChildren(stateDir.id);
+      const existing = children.find(
+        (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_LIVE_SAVE_STATE_NAME,
+      );
+      if (existing) {
+        await deleteDriveFile(existing.id);
+      }
+    }
+    await deleteCachedDriveFile(`snap:game:${game.id}`, DRIVE_LIVE_SAVE_STATE_NAME);
+  } catch {
+    // Non-fatal cleanup error
   }
 }
 

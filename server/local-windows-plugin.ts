@@ -931,8 +931,54 @@ export function localWindowsPlugin(customGamesDir?: string): Plugin {
 
           fs.rmSync(backupRoot, { recursive: true, force: true });
         }
+        // Also remove live save-state so next launch starts fresh from quick.v86state
+        const liveSavePath = path.join(targetPath, ".state", "save.v86state.gz");
+        if (fs.existsSync(liveSavePath)) {
+          fs.unlinkSync(liveSavePath);
+        }
         sendJson(res, 200, { ok: true });
         return;
+      }
+
+      // GET / PUT / DELETE /save-state -> compact delta-gzipped live save snapshot (.state/save.v86state.gz)
+      if (action === "save-state") {
+        if (!fs.statSync(targetPath).isDirectory()) {
+          sendJson(res, 400, { error: "Save state requires a game directory" });
+          return;
+        }
+        const stateDir = path.join(targetPath, ".state");
+        const savePath = path.join(stateDir, "save.v86state.gz");
+
+        if (req.method === "GET") {
+          if (!fs.existsSync(savePath)) {
+            sendJson(res, 404, { error: "Save state not found" });
+            return;
+          }
+          streamFileWithRange(req, res, savePath);
+          return;
+        }
+
+        if (req.method === "PUT") {
+          fs.mkdirSync(stateDir, { recursive: true });
+          const body = await readRequestBody(req);
+          const tmp = `${savePath}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, body);
+          fs.renameSync(tmp, savePath);
+          sendJson(res, 200, {
+            ok: true,
+            bytes: body.byteLength,
+            savedPath: formatDisplayPath(savePath),
+          });
+          return;
+        }
+
+        if (req.method === "DELETE") {
+          if (fs.existsSync(savePath)) {
+            fs.unlinkSync(savePath);
+          }
+          sendJson(res, 200, { ok: true });
+          return;
+        }
       }
 
       // GET / PUT / DELETE /state -> per-game quick VM snapshot (.state/quick.v86state)

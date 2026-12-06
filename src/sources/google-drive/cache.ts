@@ -116,6 +116,20 @@ export async function putCachedDriveFile(
   }
 }
 
+export async function deleteCachedDriveFile(scopeId: string, relPath: string): Promise<void> {
+  try {
+    const db = await openCacheDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(FILES_STORE, "readwrite");
+      tx.objectStore(FILES_STORE).delete(makeDriveCacheKey(scopeId, relPath));
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore IDB delete errors
+  }
+}
+
 export async function getCachedDriveChunk(
   fileId: string,
   versionTag: string,

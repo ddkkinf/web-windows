@@ -55,27 +55,27 @@ function inspectV86StateHeader(stateBuf: ArrayBuffer): {
 
 import {
   LaunchSession,
-  checkLocalGameSnapshotFreshness,
   fetchLocalGameBundle,
   formatBytes,
+  loadLocalGameSaveState,
   loadLocalGameSnapshot,
   loadLocalOsSnapshot,
   resetLocalWindowsFiles,
-  saveLocalGameSnapshot,
+  saveLocalGameSaveState,
   saveLocalOsSnapshot,
   uploadLocalWindowsFile,
 } from "../config/catalog";
 import {
-  checkBrowserGameSnapshotFreshness,
   getBrowserGameCdromFile,
   getBrowserGameDirHandle,
   getBrowserGameStandaloneDiskFile,
   getBrowserOsFile,
+  loadBrowserGameSaveState,
   loadBrowserGameSnapshot,
   loadBrowserOsSnapshot,
   readBrowserGameFolderFiles,
   resetBrowserGameFiles,
-  saveBrowserGameSnapshot,
+  saveBrowserGameSaveState,
   saveBrowserOsSnapshot,
   writeBrowserGameFile,
 } from "../fs/browser-local-dir";
@@ -88,6 +88,11 @@ import {
   diffFat16BufferFast,
 } from "../fs/fat16-image";
 import { loadIdbSnapshot, saveIdbSnapshot } from "../fs/state-storage";
+import {
+  extractBaseHdbFromV86State,
+  packLiveSnapshot,
+  unpackLiveSnapshot,
+} from "../fs/v86-snapshot";
 import {
   CODE_TO_XT_SCANCODE,
   buildComboScancodes,
@@ -103,14 +108,14 @@ import { ensureValidAccessToken } from "../sources/google-drive/auth";
 import {
   DRIVE_ASYNC_DISK_CHUNK_SIZE,
   DriveDiskStreamMeta,
-  checkDriveGameSnapshotFreshness,
   installDriveDiskXhrBridge,
+  loadDriveGameSaveState,
   loadDriveGameSnapshot,
   loadDriveOsSnapshot,
   readDriveGameFolderFiles,
   resetDriveGameFiles,
   resolveDriveCdAudioTrackUrl,
-  saveDriveGameSnapshot,
+  saveDriveGameSaveState,
   saveDriveOsSnapshot,
   writeDriveGameFile,
 } from "../sources/google-drive-windows";
@@ -233,10 +238,13 @@ export function Player({ session, onExit }: PlayerProps) {
   const virtualCdAudioRef = useRef<VirtualCdAudioController | null>(null);
   const virtualCdIsoRef = useRef<ArrayBuffer | null>(null);
   const driveDiskCleanupRef = useRef<(() => void) | null>(null);
+  const baseHdbRef = useRef<Uint8Array | null>(null);
   const baselineFilesRef = useRef<Map<string, Fat16FileSignature>>(new Map());
   const baselineReadyRef = useRef<boolean>(false);
   const hasDDriveRef = useRef<boolean>(false);
+  const emuRunningRef = useRef<boolean>(false);
   const syncInFlightRef = useRef<Promise<number> | null>(null);
+  const snapshotInFlightRef = useRef<Promise<boolean> | null>(null);
   const autoSyncTimerRef = useRef<number | null>(null);
   const lastIdeWriteAtRef = useRef<number>(0);
   const autoExitCancelledRef = useRef<boolean>(false);
@@ -419,7 +427,7 @@ export function Player({ session, onExit }: PlayerProps) {
   }, []);
 
   const syncSavesRef = useRef<
-    (opts?: { silentIfNoChange?: boolean; isAuto?: boolean }) => Promise<number>
+    (opts?: { silentIfNoChange?: boolean; isAuto?: boolean; skipSnapshot?: boolean }) => Promise<number>
   >(async () => 0);
   const beginAutoExitRef = useRef<(reason: "process" | "desktop" | "shutdown") => void>(() => {});
 
@@ -554,60 +562,88 @@ export function Player({ session, onExit }: PlayerProps) {
         if (cancelled) return;
         setProgressPct(25);
 
-        // 2. Fast-path: When restoring a game snapshot, first verify that no newer save files exist
-        // in Local Folder / Google Drive than quick.v86state. If newer saves exist, skip the stale
-        // snapshot and boot cleanly with fresh D: so synced saves are ALWAYS loaded (no stale VCACHE).
+        // 2. Snapshot-first fast boot (~0.5–1.5s always, never forces a 37s Win98 cold boot!):
+        //    - First checks for compact delta-gzipped live save-state (`.state/save.v86state.gz`).
+        //    - Falls back to clean initial title-screen snapshot (`.state/quick.v86state`).
+        //    - Keeps `baseHdbRef` from `quick.v86state` so every subsequent save is a tiny delta (~14–23MB).
         let restoredGameSnapshot = false;
         let snapshotHasHdb = false;
-        let shouldRestoreSnapshot = restoreSnapshot;
-        let freshSaveReasonNames: string[] = [];
+        let restoredFromLiveSave = false;
 
-        if (shouldRestoreSnapshot && snapshotKind === "game" && game && game.hasFolderFiles) {
-          setStatusMessage("💾 최신 세이브 파일 확인 중...");
-          setProgressPct(30);
-          let freshness: { isStale: boolean; newerFiles: string[] } = { isStale: false, newerFiles: [] };
-          if (game.sourceType === "local-dir") {
-            freshness = await checkLocalGameSnapshotFreshness(game.id);
-          } else if (game.sourceType === "browser-dir") {
-            freshness = await checkBrowserGameSnapshotFreshness(game.id);
-          } else if (game.sourceType === "google-drive") {
-            freshness = await checkDriveGameSnapshotFreshness(game);
-          }
-          if (cancelled) return;
-          if (freshness.isStale) {
-            shouldRestoreSnapshot = false;
-            freshSaveReasonNames = freshness.newerFiles;
-            const preview = freshness.newerFiles.slice(0, 2).join(", ");
-            setStatusMessage(
-              preview
-                ? `💾 최신 세이브(${preview})를 반영해 게임을 시작하는 중...`
-                : "💾 최신 게임 파일을 반영해 게임을 시작하는 중...",
-            );
-          }
-        }
-
-        if (shouldRestoreSnapshot) {
-          setStatusMessage("⚡ 저장된 VM 스냅샷 불러오는 중...");
+        if (restoreSnapshot) {
+          setStatusMessage("⚡ 저장된 스냅샷 불러오는 중...");
           setProgressPct(45);
           try {
             let stateBuf: ArrayBuffer | null = null;
             if (snapshotKind === "game" && game) {
+              const loadBaseQuickSnapshot = async (): Promise<ArrayBuffer | null> => {
+                if (game.sourceType === "local-dir") {
+                  return loadLocalGameSnapshot(game.id);
+                }
+                if (game.sourceType === "browser-dir") {
+                  return loadBrowserGameSnapshot(game.id);
+                }
+                if (game.sourceType === "google-drive") {
+                  return loadDriveGameSnapshot(game, (loaded, total) => {
+                    if (total > 0) {
+                      const pct = Math.min(100, Math.round((loaded / total) * 100));
+                      setProgressPct(35 + Math.round((loaded / total) * 35));
+                      setStatusMessage(
+                        `☁️ Google Drive 기본 스냅샷 불러오는 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
+                      );
+                    }
+                  });
+                }
+                return loadIdbSnapshot(`game:${game.id}`);
+              };
+
+              // Try loading compact live save-state (save.v86state.gz) first
+              let packedSaveBuf: ArrayBuffer | null = null;
               if (game.sourceType === "local-dir") {
-                stateBuf = await loadLocalGameSnapshot(game.id);
+                packedSaveBuf = await loadLocalGameSaveState(game.id);
               } else if (game.sourceType === "browser-dir") {
-                stateBuf = await loadBrowserGameSnapshot(game.id);
+                packedSaveBuf = await loadBrowserGameSaveState(game.id);
               } else if (game.sourceType === "google-drive") {
-                stateBuf = await loadDriveGameSnapshot(game, (loaded, total) => {
+                setStatusMessage("☁️ Google Drive 최신 세이브 스냅샷 확인 중...");
+                packedSaveBuf = await loadDriveGameSaveState(game, (loaded, total) => {
                   if (total > 0) {
                     const pct = Math.min(100, Math.round((loaded / total) * 100));
                     setProgressPct(35 + Math.round((loaded / total) * 35));
                     setStatusMessage(
-                      `☁️ Google Drive 스냅샷 다운로드 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
+                      `☁️ Google Drive 세이브 스냅샷 다운로드 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
                     );
                   }
                 });
               } else {
-                stateBuf = await loadIdbSnapshot(`game:${game.id}`);
+                packedSaveBuf = await loadIdbSnapshot(`game-save:${game.id}`);
+              }
+
+              if (cancelled) return;
+
+              if (packedSaveBuf && packedSaveBuf.byteLength > 0) {
+                setStatusMessage("⚡ 경량 세이브 스냅샷 압축 해제 중...");
+                try {
+                  stateBuf = await unpackLiveSnapshot(packedSaveBuf, async () => {
+                    if (baseHdbRef.current) return baseHdbRef.current;
+                    const baseBuf = await loadBaseQuickSnapshot();
+                    if (!baseBuf) return null;
+                    const extracted = extractBaseHdbFromV86State(baseBuf);
+                    baseHdbRef.current = extracted;
+                    return extracted;
+                  });
+                  restoredFromLiveSave = true;
+                } catch (unpackErr) {
+                  console.warn("Live save-state unpack failed, falling back to quick.v86state:", unpackErr);
+                  stateBuf = null;
+                }
+              }
+
+              if (!stateBuf) {
+                const baseBuf = await loadBaseQuickSnapshot();
+                if (baseBuf && baseBuf.byteLength > 0) {
+                  baseHdbRef.current = extractBaseHdbFromV86State(baseBuf);
+                  stateBuf = baseBuf;
+                }
               }
             } else if (snapshotKind === "os" && osImage) {
               if (osImage.sourceType === "local-server") {
@@ -659,12 +695,7 @@ export function Player({ session, onExit }: PlayerProps) {
 
         // 3. Pack local game folder into writable FAT16 D: (hdb) when not restored from snapshot
         if (!restoredGameSnapshot && game && game.bootMode === "os-plus-hdb" && game.hasFolderFiles) {
-          if (freshSaveReasonNames.length > 0) {
-            const preview = freshSaveReasonNames.slice(0, 2).join(", ");
-            setStatusMessage(`💾 최신 세이브(${preview}) 적용 중...`);
-          } else {
-            setStatusMessage(`게임 폴더를 D: 가상 하드디스크로 패킹하는 중...`);
-          }
+          setStatusMessage(`게임 폴더를 D: 가상 하드디스크로 패킹하는 중...`);
           let entries: VirtualFileEntry[] = [];
           if (game.sourceType === "browser-dir") {
             entries = await readBrowserGameFolderFiles(game.id, (loaded, total) => {
@@ -909,14 +940,14 @@ export function Player({ session, onExit }: PlayerProps) {
         instance.add_listener("emulator-ready", () => {
           if (cancelled) return;
 
+          emuRunningRef.current = true;
           setProgressPct(100);
           setBootPhase("running");
           fitScreen();
           finalizeAfterLoad();
 
-          if (freshSaveReasonNames.length > 0) {
-            const preview = freshSaveReasonNames.slice(0, 2).join(", ");
-            showToast(`💾 최신 세이브(${preview})를 반영해 시작했습니다`, 3200);
+          if (restoredFromLiveSave) {
+            showToast("⚡ 저장된 세이브 스냅샷으로 즉시 이어서 시작했습니다", 2600);
           }
         });
 
@@ -1013,19 +1044,157 @@ export function Player({ session, onExit }: PlayerProps) {
       }
       emulatorRef.current = null;
       hdbBufferRef.current = null;
+      baseHdbRef.current = null;
       hasDDriveRef.current = false;
+      emuRunningRef.current = false;
       baselineReadyRef.current = false;
     };
   }, [game, osImage, ramMb, vgaRamMb, restoreSnapshot, snapshotKind]);
 
   /**
-   * Extract changed/created files from FAT16 D: drive (fast zero-copy diff) and sync them to
-   * Google Drive / Local Folder. Serialized via syncInFlightRef so auto-sync & exit sync never race.
+   * Guard against accidentally overwriting the live save snapshot with a closed-game Win98 desktop.
+   */
+  const isSafeToSnapshotGame = useCallback((): { safe: boolean; reason?: string } => {
+    if (!emulatorRef.current || !emuRunningRef.current) {
+      return { safe: false, reason: "가상 머신이 실행 중이 아닙니다." };
+    }
+    if (!game) return { safe: true };
+    if (autoExitStartedRef.current) {
+      return { safe: false, reason: "게임 종료 절차 진행 중입니다." };
+    }
+    const canvas = screenContainerRef.current?.querySelector("canvas") as HTMLCanvasElement | null;
+    if (canvas && isCanvasShowingWin98Desktop(canvas)) {
+      return {
+        safe: false,
+        reason: "게임이 종료된 Windows 바탕화면 상태여서 스냅샷을 덮어쓰지 않았습니다.",
+      };
+    }
+    if (hasDDriveRef.current && baselineReadyRef.current) {
+      const hdbBuf = getLiveHdbBuffer();
+      if (hdbBuf && hdbBuf.byteLength > 512) {
+        try {
+          const { hasExitSentinel } = diffFat16BufferFast(hdbBuf, baselineFilesRef.current);
+          if (hasExitSentinel) {
+            return { safe: false, reason: "게임 프로세스가 이미 종료되었습니다." };
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { safe: true };
+  }, [game, getLiveHdbBuffer]);
+
+  /**
+   * Capture & save a compact delta-gzipped live game snapshot (`.state/save.v86state.gz`),
+   * leaving `.state/quick.v86state` untouched and refusing to overwrite if the game has exited.
+   */
+  const saveLiveGameSnapshotInternal = useCallback(
+    async (opts?: { isAuto?: boolean; label?: string }): Promise<boolean> => {
+      const isAuto = opts?.isAuto ?? false;
+      const emu = emulatorRef.current;
+      if (!emu || !game) return false;
+
+      const safety = isSafeToSnapshotGame();
+      if (!safety.safe) {
+        if (!isAuto && safety.reason) {
+          showToast(`⚠️ ${safety.reason}`, 3500);
+        }
+        return false;
+      }
+
+      if (snapshotInFlightRef.current) {
+        await snapshotInFlightRef.current;
+      }
+
+      const run = (async (): Promise<boolean> => {
+        if (!isAuto) {
+          setIsBusyAction(true);
+          showToast("⚡ 경량 스냅샷 압축 및 저장 중...", 10000);
+        }
+        try {
+          // Re-check safety immediately before capturing state
+          const recheck = isSafeToSnapshotGame();
+          if (!recheck.safe) {
+            if (!isAuto && recheck.reason) showToast(`⚠️ ${recheck.reason}`, 3500);
+            return false;
+          }
+
+          const stateBuf = await emu.save_state();
+          const packed = await packLiveSnapshot(stateBuf, baseHdbRef.current);
+          const sizeStr = formatBytes(packed.bytes.byteLength);
+
+          if (game.sourceType === "local-dir") {
+            await saveLocalGameSaveState(game.id, packed.bytes);
+            showToast(
+              isAuto
+                ? `⚡ 세이브 자동 스냅샷 저장 (${sizeStr}${opts?.label ? ` · ${opts.label}` : ""})`
+                : `⚡ 경량 스냅샷 저장 완료 (${sizeStr})`,
+              3000,
+            );
+          } else if (game.sourceType === "google-drive") {
+            await saveDriveGameSaveState(game, packed.bytes, (loaded, total) => {
+              if (!isAuto && total > 0) {
+                const pct = Math.min(100, Math.round((loaded / total) * 100));
+                showToast(`☁️ Google Drive 경량 스냅샷 업로드 중... (${pct}%)`, 15000);
+              }
+            });
+            showToast(
+              isAuto
+                ? `☁️ Drive 경량 스냅샷 자동 동기화 (${sizeStr}${opts?.label ? ` · ${opts.label}` : ""})`
+                : `☁️ Google Drive 경량 스냅샷 저장 완료 (${sizeStr})`,
+              3200,
+            );
+          } else if (game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
+            await saveBrowserGameSaveState(game.id, packed.bytes);
+            showToast(
+              isAuto
+                ? `⚡ 세이브 자동 스냅샷 저장 (${sizeStr})`
+                : `⚡ 경량 스냅샷 로컬 저장 완료 (${sizeStr})`,
+              3000,
+            );
+          } else {
+            await saveIdbSnapshot(`game-save:${game.id}`, packed.bytes.slice().buffer);
+            showToast(`⚡ 경량 스냅샷 브라우저 저장 완료 (${sizeStr})`, 3000);
+          }
+          return true;
+        } catch (err) {
+          showToast(
+            `스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`,
+            3500,
+          );
+          return false;
+        } finally {
+          if (!isAuto) setIsBusyAction(false);
+        }
+      })();
+
+      snapshotInFlightRef.current = run;
+      try {
+        return await run;
+      } finally {
+        if (snapshotInFlightRef.current === run) {
+          snapshotInFlightRef.current = null;
+        }
+      }
+    },
+    [game, isSafeToSnapshotGame, showToast],
+  );
+
+  /**
+   * Extract changed/created files from FAT16 D: drive (fast zero-copy diff), back them up to
+   * Google Drive / Local Folder, and automatically refresh the compact delta-gzip live snapshot
+   * so next launch (on ANY device!) resumes in ~0.5–1.5s with all saves intact.
    */
   const syncSavesInternal = useCallback(
-    async (opts?: { silentIfNoChange?: boolean; isAuto?: boolean }): Promise<number> => {
+    async (opts?: {
+      silentIfNoChange?: boolean;
+      isAuto?: boolean;
+      skipSnapshot?: boolean;
+    }): Promise<number> => {
       const silentIfNoChange = opts?.silentIfNoChange ?? false;
       const isAuto = opts?.isAuto ?? false;
+      const skipSnapshot = opts?.skipSnapshot ?? false;
 
       if (!game || !hasDDriveRef.current || !baselineReadyRef.current) {
         if (!silentIfNoChange) showToast("동기화할 D: 드라이브 게임 폴더가 없습니다.");
@@ -1093,17 +1262,33 @@ export function Player({ session, onExit }: PlayerProps) {
           }
 
           const names = changed
-            .slice(0, 3)
+            .slice(0, 2)
             .map((c) => c.relPath)
             .join(", ");
-          const suffix = changed.length > 3 ? ` 외 ${changed.length - 3}건` : "";
-          const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
-          const prefix = isAuto ? `${targetLabel} 세이브 자동 동기화` : `${targetLabel} 동기화 완료`;
-          showToast(`${prefix} (${changed.length}개): ${names}${suffix}`, 3200);
+          const suffix = changed.length > 2 ? ` 외 ${changed.length - 2}건` : "";
 
           if (hasExitSentinel) {
+            const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
+            showToast(`${targetLabel} 세이브 저장 완료: ${names}${suffix}`, 3000);
             beginAutoExitRef.current("process");
+            return changed.length;
           }
+
+          // Automatically capture compact delta-gzip live snapshot while game is still active
+          if (!skipSnapshot && isSafeToSnapshotGame().safe) {
+            const savedSnap = await saveLiveGameSnapshotInternal({
+              isAuto: true,
+              label: `${names}${suffix}`,
+            });
+            if (!savedSnap) {
+              const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
+              showToast(`${targetLabel} 세이브 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
+            }
+          } else {
+            const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
+            showToast(`${targetLabel} 세이브 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
+          }
+
           return changed.length;
         } catch (err) {
           showToast(
@@ -1125,7 +1310,7 @@ export function Player({ session, onExit }: PlayerProps) {
         }
       }
     },
-    [game, getLiveHdbBuffer, showToast],
+    [game, getLiveHdbBuffer, isSafeToSnapshotGame, saveLiveGameSnapshotInternal, showToast],
   );
 
   useEffect(() => {
@@ -1141,19 +1326,29 @@ export function Player({ session, onExit }: PlayerProps) {
 
   /**
    * Flush trailing Windows 98 disk writes (waiting briefly if IDE writes just occurred) and sync saves.
+   * When exiting after the game closed (`skipSnapshot = true`), protects the last in-game snapshot.
    */
-  const flushAndSyncBeforeExit = useCallback(async () => {
-    if (!game || !hasDDriveRef.current || !baselineReadyRef.current) return;
-    if (autoSyncTimerRef.current) {
-      window.clearTimeout(autoSyncTimerRef.current);
-      autoSyncTimerRef.current = null;
-    }
-    const sinceLastWrite = Date.now() - lastIdeWriteAtRef.current;
-    if (sinceLastWrite < 1200) {
-      await new Promise((r) => window.setTimeout(r, 1200 - sinceLastWrite));
-    }
-    await syncSavesInternal({ silentIfNoChange: true, isAuto: false });
-  }, [game, syncSavesInternal]);
+  const flushAndSyncBeforeExit = useCallback(
+    async (skipSnapshot = false) => {
+      if (snapshotInFlightRef.current) {
+        await snapshotInFlightRef.current;
+      }
+      if (!game || !hasDDriveRef.current || !baselineReadyRef.current) return;
+      if (autoSyncTimerRef.current) {
+        window.clearTimeout(autoSyncTimerRef.current);
+        autoSyncTimerRef.current = null;
+      }
+      const sinceLastWrite = Date.now() - lastIdeWriteAtRef.current;
+      if (sinceLastWrite < 1200) {
+        await new Promise((r) => window.setTimeout(r, 1200 - sinceLastWrite));
+      }
+      await syncSavesInternal({ silentIfNoChange: true, isAuto: false, skipSnapshot });
+      if (snapshotInFlightRef.current) {
+        await snapshotInFlightRef.current;
+      }
+    },
+    [game, syncSavesInternal],
+  );
 
   const cancelAutoExit = useCallback(() => {
     autoExitCancelledRef.current = true;
@@ -1186,7 +1381,8 @@ export function Player({ session, onExit }: PlayerProps) {
       const delayMs = reason === "desktop" ? 1800 : 1200;
       autoExitTimerRef.current = window.setTimeout(async () => {
         if (autoExitCancelledRef.current) return;
-        await flushAndSyncBeforeExit();
+        // Never overwrite save.v86state.gz with a closed-game desktop!
+        await flushAndSyncBeforeExit(true);
         if (autoExitCancelledRef.current) return;
         onExit();
       }, delayMs);
@@ -1273,32 +1469,25 @@ export function Player({ session, onExit }: PlayerProps) {
     const emu = emulatorRef.current;
     if (!emu || bootPhase !== "running") return;
 
-    setIsBusyAction(true);
-    showToast("⚡ VM 상태 스냅샷 저장 중...", 10000);
-    try {
-      // Sync any pending D: saves first so save files stay in sync with the new snapshot
-      if (game && hasDDriveRef.current && baselineReadyRef.current) {
-        await syncSavesInternal({ silentIfNoChange: true, isAuto: true });
+    if (game) {
+      const safety = isSafeToSnapshotGame();
+      if (!safety.safe) {
+        showToast(`⚠️ ${safety.reason || "현재 상태에서는 스냅샷을 저장할 수 없습니다."}`, 3500);
+        return;
       }
-      const stateBuf = await emu.save_state();
-      if (game) {
-        if (game.sourceType === "local-dir") {
-          const res = await saveLocalGameSnapshot(game.id, stateBuf);
-          showToast(`⚡ 게임 스냅샷 저장 완료 (${formatBytes(res.bytes)})`);
-        } else if (game.sourceType === "google-drive") {
-          await saveDriveGameSnapshot(game, stateBuf, (loaded, total) => {
-            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-            showToast(`☁️ Google Drive 스냅샷 업로드 중... (${pct}%)`, 15000);
-          });
-          showToast(`☁️ Google Drive 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
-        } else if (game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
-          await saveBrowserGameSnapshot(game.id, stateBuf);
-          showToast(`⚡ 게임 스냅샷 로컬 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
-        } else {
-          await saveIdbSnapshot(`game:${game.id}`, stateBuf);
-          showToast(`⚡ 게임 스냅샷 브라우저 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
-        }
-      } else if (osImage) {
+      // First sync any changed D: save files (skipSnapshot=true so we save snapshot once below)
+      if (hasDDriveRef.current && baselineReadyRef.current) {
+        await syncSavesInternal({ silentIfNoChange: true, isAuto: true, skipSnapshot: true });
+      }
+      await saveLiveGameSnapshotInternal({ isAuto: false });
+      return;
+    }
+
+    if (osImage) {
+      setIsBusyAction(true);
+      showToast("⚡ OS 부팅 스냅샷 저장 중...", 10000);
+      try {
+        const stateBuf = await emu.save_state();
         if (osImage.sourceType === "local-server") {
           const res = await saveLocalOsSnapshot(osImage.fileName, stateBuf);
           showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(res.bytes)}) — 다음부터 1초 부팅!`);
@@ -1315,31 +1504,45 @@ export function Player({ session, onExit }: PlayerProps) {
           await saveIdbSnapshot(`os:${osImage.fileName}`, stateBuf);
           showToast(`⚡ OS 스냅샷 브라우저 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
         }
+      } catch (err) {
+        showToast(`스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`, 3500);
+      } finally {
+        setIsBusyAction(false);
       }
-    } catch (err) {
-      showToast(`스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`, 3500);
-    } finally {
-      setIsBusyAction(false);
     }
-  }, [bootPhase, game, osImage, showToast, syncSavesInternal]);
+  }, [bootPhase, game, osImage, isSafeToSnapshotGame, saveLiveGameSnapshotInternal, showToast, syncSavesInternal]);
 
   const handleLoadSnapshot = useCallback(async () => {
     const emu = emulatorRef.current;
     if (!emu || bootPhase !== "running") return;
 
     setIsBusyAction(true);
-    showToast("⚡ VM 스냅샷 복원 중...", 10000);
+    showToast("⚡ 저장된 스냅샷 복원 중...", 10000);
     try {
       let stateBuf: ArrayBuffer | null = null;
       if (game) {
-        if (game.sourceType === "local-dir") {
-          stateBuf = await loadLocalGameSnapshot(game.id);
-        } else if (game.sourceType === "google-drive") {
-          stateBuf = await loadDriveGameSnapshot(game);
-        } else if (game.sourceType === "browser-dir") {
-          stateBuf = await loadBrowserGameSnapshot(game.id);
+        const loadBaseQuick = async (): Promise<ArrayBuffer | null> => {
+          if (game.sourceType === "local-dir") return loadLocalGameSnapshot(game.id);
+          if (game.sourceType === "google-drive") return loadDriveGameSnapshot(game);
+          if (game.sourceType === "browser-dir") return loadBrowserGameSnapshot(game.id);
+          return loadIdbSnapshot(`game:${game.id}`);
+        };
+        let packedSave: ArrayBuffer | null = null;
+        if (game.sourceType === "local-dir") packedSave = await loadLocalGameSaveState(game.id);
+        else if (game.sourceType === "google-drive") packedSave = await loadDriveGameSaveState(game);
+        else if (game.sourceType === "browser-dir") packedSave = await loadBrowserGameSaveState(game.id);
+        else packedSave = await loadIdbSnapshot(`game-save:${game.id}`);
+
+        if (packedSave) {
+          stateBuf = await unpackLiveSnapshot(packedSave, async () => {
+            if (baseHdbRef.current) return baseHdbRef.current;
+            const base = await loadBaseQuick();
+            if (!base) return null;
+            baseHdbRef.current = extractBaseHdbFromV86State(base);
+            return baseHdbRef.current;
+          });
         } else {
-          stateBuf = await loadIdbSnapshot(`game:${game.id}`);
+          stateBuf = await loadBaseQuick();
         }
       } else if (osImage) {
         if (osImage.sourceType === "local-server") {

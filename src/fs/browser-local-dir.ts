@@ -651,17 +651,59 @@ export async function resetBrowserGameFiles(gameId: string): Promise<void> {
   if (!dirHandle) {
     throw new Error("로컬 폴더 핸들을 찾을 수 없습니다.");
   }
-  const backupRoot = await dirHandle.getDirectoryHandle(".initial-backup", { create: false });
-  const backups = await collectDirHandleFiles(backupRoot);
-  for (const item of backups) {
-    const file: File = await item.fileHandle.getFile();
-    const parts = item.relPath.split("/").filter(Boolean);
-    const fileName = parts.pop()!;
-    const targetDir = await getSubDirHandle(dirHandle, parts, true);
-    const destHandle = await targetDir.getFileHandle(fileName, { create: true });
-    const writable = await destHandle.createWritable();
-    await writable.write(await file.arrayBuffer());
-    await writable.close();
+  try {
+    const backupRoot = await dirHandle.getDirectoryHandle(".initial-backup", { create: false });
+    const backups = await collectDirHandleFiles(backupRoot);
+    for (const item of backups) {
+      const file: File = await item.fileHandle.getFile();
+      const parts = item.relPath.split("/").filter(Boolean);
+      const fileName = parts.pop()!;
+      const targetDir = await getSubDirHandle(dirHandle, parts, true);
+      const destHandle = await targetDir.getFileHandle(fileName, { create: true });
+      const writable = await destHandle.createWritable();
+      await writable.write(await file.arrayBuffer());
+      await writable.close();
+    }
+  } catch {
+    // No .initial-backup folder; still delete live save-state
+  }
+  await deleteBrowserGameSaveState(gameId);
+}
+
+export async function saveBrowserGameSaveState(
+  gameId: string,
+  bytes: Uint8Array,
+): Promise<void> {
+  const dirHandle = gameDirHandles.get(gameId);
+  if (!dirHandle) throw new Error("로컬 게임 폴더 쓰기 권한이 없습니다.");
+  const stateDir = await dirHandle.getDirectoryHandle(".state", { create: true });
+  const fh = await stateDir.getFileHandle("save.v86state.gz", { create: true });
+  const writable = await fh.createWritable();
+  await writable.write(bytes);
+  await writable.close();
+}
+
+export async function loadBrowserGameSaveState(gameId: string): Promise<ArrayBuffer | null> {
+  try {
+    const dirHandle = gameDirHandles.get(gameId);
+    if (!dirHandle) return null;
+    const stateDir = await dirHandle.getDirectoryHandle(".state", { create: false });
+    const fh = await stateDir.getFileHandle("save.v86state.gz", { create: false });
+    const f: File = await fh.getFile();
+    return f.arrayBuffer();
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteBrowserGameSaveState(gameId: string): Promise<void> {
+  try {
+    const dirHandle = gameDirHandles.get(gameId);
+    if (!dirHandle) return;
+    const stateDir = await dirHandle.getDirectoryHandle(".state", { create: false });
+    await stateDir.removeEntry("save.v86state.gz");
+  } catch {
+    // Ignore if absent
   }
 }
 
