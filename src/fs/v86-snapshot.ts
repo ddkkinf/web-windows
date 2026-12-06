@@ -12,6 +12,20 @@
  *   - Mode 0 (full gzip): fallback when no matching base `hdb` is available.
  */
 
+export interface SnapshotSlotMeta {
+  slot: number; // 0 = auto, 1..4 = manual slots
+  savedAt: number;
+  bytes: number;
+  thumbDataUrl?: string;
+}
+
+export type SnapshotSlotsManifest = Record<string, SnapshotSlotMeta>;
+
+export function getSlotFileName(slot: number): string {
+  const n = Math.max(0, Math.min(9, Math.floor(slot || 0)));
+  return n === 0 ? "save.v86state.gz" : `slot-${n}.v86state.gz`;
+}
+
 const WWS1_MAGIC = [0x57, 0x57, 0x53, 0x31]; // "WWS1"
 const PAGE_SIZE = 4096;
 

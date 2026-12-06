@@ -673,22 +673,28 @@ export async function resetBrowserGameFiles(gameId: string): Promise<void> {
 export async function saveBrowserGameSaveState(
   gameId: string,
   bytes: Uint8Array,
+  slot = 0,
 ): Promise<void> {
   const dirHandle = gameDirHandles.get(gameId);
   if (!dirHandle) throw new Error("로컬 게임 폴더 쓰기 권한이 없습니다.");
   const stateDir = await dirHandle.getDirectoryHandle(".state", { create: true });
-  const fh = await stateDir.getFileHandle("save.v86state.gz", { create: true });
+  const fname = slot === 0 ? "save.v86state.gz" : `slot-${slot}.v86state.gz`;
+  const fh = await stateDir.getFileHandle(fname, { create: true });
   const writable = await fh.createWritable();
   await writable.write(bytes);
   await writable.close();
 }
 
-export async function loadBrowserGameSaveState(gameId: string): Promise<ArrayBuffer | null> {
+export async function loadBrowserGameSaveState(
+  gameId: string,
+  slot = 0,
+): Promise<ArrayBuffer | null> {
   try {
     const dirHandle = gameDirHandles.get(gameId);
     if (!dirHandle) return null;
     const stateDir = await dirHandle.getDirectoryHandle(".state", { create: false });
-    const fh = await stateDir.getFileHandle("save.v86state.gz", { create: false });
+    const fname = slot === 0 ? "save.v86state.gz" : `slot-${slot}.v86state.gz`;
+    const fh = await stateDir.getFileHandle(fname, { create: false });
     const f: File = await fh.getFile();
     return f.arrayBuffer();
   } catch {
@@ -696,14 +702,70 @@ export async function loadBrowserGameSaveState(gameId: string): Promise<ArrayBuf
   }
 }
 
-export async function deleteBrowserGameSaveState(gameId: string): Promise<void> {
+export async function deleteBrowserGameSaveState(gameId: string, slot = 0): Promise<void> {
   try {
     const dirHandle = gameDirHandles.get(gameId);
     if (!dirHandle) return;
     const stateDir = await dirHandle.getDirectoryHandle(".state", { create: false });
-    await stateDir.removeEntry("save.v86state.gz");
+    const fname = slot === 0 ? "save.v86state.gz" : `slot-${slot}.v86state.gz`;
+    await stateDir.removeEntry(fname);
   } catch {
     // Ignore if absent
+  }
+}
+
+export async function loadBrowserGameSlotsManifest(
+  gameId: string,
+): Promise<Record<string, { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }>> {
+  const out: Record<
+    string,
+    { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }
+  > = {};
+  try {
+    const dirHandle = gameDirHandles.get(gameId);
+    if (!dirHandle) return out;
+    const stateDir = await dirHandle.getDirectoryHandle(".state", { create: false });
+    try {
+      const mh = await stateDir.getFileHandle("slots.json", { create: false });
+      const mf: File = await mh.getFile();
+      Object.assign(out, JSON.parse(await mf.text()));
+    } catch {
+      // No slots.json yet
+    }
+    for (let s = 0; s <= 4; s++) {
+      const fname = s === 0 ? "save.v86state.gz" : `slot-${s}.v86state.gz`;
+      try {
+        const fh = await stateDir.getFileHandle(fname, { create: false });
+        const f: File = await fh.getFile();
+        if (!out[String(s)]) {
+          out[String(s)] = { slot: s, savedAt: f.lastModified, bytes: f.size };
+        } else {
+          out[String(s)].bytes = f.size;
+        }
+      } catch {
+        delete out[String(s)];
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
+}
+
+export async function saveBrowserGameSlotsManifest(
+  gameId: string,
+  manifest: Record<string, { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }>,
+): Promise<void> {
+  try {
+    const dirHandle = gameDirHandles.get(gameId);
+    if (!dirHandle) return;
+    const stateDir = await dirHandle.getDirectoryHandle(".state", { create: true });
+    const fh = await stateDir.getFileHandle("slots.json", { create: true });
+    const w = await fh.createWritable();
+    await w.write(JSON.stringify(manifest));
+    await w.close();
+  } catch {
+    // ignore
   }
 }
 

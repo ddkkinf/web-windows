@@ -244,9 +244,14 @@ export async function loadLocalGameSnapshot(gameId: string): Promise<ArrayBuffer
   return res.arrayBuffer();
 }
 
-export async function loadLocalGameSaveState(gameId: string): Promise<ArrayBuffer | null> {
+export async function loadLocalGameSaveState(
+  gameId: string,
+  slot = 0,
+): Promise<ArrayBuffer | null> {
   const encodedId = encodeURIComponent(gameId);
-  const res = await fetch(`/api/win-games/games/${encodedId}/save-state`, { cache: "no-store" });
+  const res = await fetch(`/api/win-games/games/${encodedId}/save-state?slot=${slot}`, {
+    cache: "no-store",
+  });
   if (res.status === 404) return null;
   if (!res.ok) {
     throw new Error(`세이브 스냅샷 불러오기 실패 (HTTP ${res.status})`);
@@ -257,9 +262,10 @@ export async function loadLocalGameSaveState(gameId: string): Promise<ArrayBuffe
 export async function saveLocalGameSaveState(
   gameId: string,
   bytes: Uint8Array,
+  slot = 0,
 ): Promise<{ ok: boolean; bytes: number; savedPath: string }> {
   const encodedId = encodeURIComponent(gameId);
-  const res = await fetch(`/api/win-games/games/${encodedId}/save-state`, {
+  const res = await fetch(`/api/win-games/games/${encodedId}/save-state?slot=${slot}`, {
     method: "PUT",
     headers: { "Content-Type": "application/octet-stream" },
     body: bytes as unknown as BodyInit,
@@ -270,9 +276,37 @@ export async function saveLocalGameSaveState(
   return (await res.json()) as { ok: boolean; bytes: number; savedPath: string };
 }
 
-export async function deleteLocalGameSaveState(gameId: string): Promise<void> {
+export async function deleteLocalGameSaveState(gameId: string, slot = 0): Promise<void> {
   const encodedId = encodeURIComponent(gameId);
-  await fetch(`/api/win-games/games/${encodedId}/save-state`, { method: "DELETE" });
+  await fetch(`/api/win-games/games/${encodedId}/save-state?slot=${slot}`, { method: "DELETE" });
+}
+
+export async function loadLocalGameSlotsManifest(
+  gameId: string,
+): Promise<Record<string, { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }>> {
+  try {
+    const encodedId = encodeURIComponent(gameId);
+    const res = await fetch(`/api/win-games/games/${encodedId}/save-slots`, { cache: "no-store" });
+    if (!res.ok) return {};
+    return (await res.json()) as Record<
+      string,
+      { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }
+    >;
+  } catch {
+    return {};
+  }
+}
+
+export async function saveLocalGameSlotsManifest(
+  gameId: string,
+  manifest: Record<string, { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }>,
+): Promise<void> {
+  const encodedId = encodeURIComponent(gameId);
+  await fetch(`/api/win-games/games/${encodedId}/save-slots`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(manifest),
+  });
 }
 
 export async function checkLocalGameSnapshotFreshness(

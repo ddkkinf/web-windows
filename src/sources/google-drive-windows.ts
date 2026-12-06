@@ -1240,16 +1240,19 @@ export async function resetDriveGameFiles(game: WindowsGameConfig): Promise<void
   await deleteDriveGameSaveState(game);
 }
 
-const DRIVE_LIVE_SAVE_STATE_NAME = "save.v86state.gz";
+function driveSlotFileName(slot: number): string {
+  const n = Math.max(0, Math.min(9, Math.floor(slot || 0)));
+  return n === 0 ? "save.v86state.gz" : `slot-${n}.v86state.gz`;
+}
 
 /**
- * Load the latest compact delta-gzipped live save snapshot (`.state/save.v86state.gz`)
- * from Google Drive (checking live Drive metadata so Device B always gets Device A's latest save,
- * while hitting IndexedDB cache with 0ms download on the same device).
+ * Load a compact delta-gzipped live save snapshot (`.state/save.v86state.gz` for slot 0,
+ * or `.state/slot-N.v86state.gz` for slots 1..4) from Google Drive.
  */
 export async function loadDriveGameSaveState(
   game: WindowsGameConfig,
   onProgress?: (loaded: number, total: number) => void,
+  slot = 0,
 ): Promise<ArrayBuffer | null> {
   try {
     await ensureValidAccessToken(15 * 60_000);
@@ -1270,13 +1273,14 @@ export async function loadDriveGameSaveState(
       game.snapshotSize = Number(baseSnap.size) || game.snapshotSize;
     }
 
+    const targetName = driveSlotFileName(slot);
     const saveFile = stateChildren.find(
-      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_LIVE_SAVE_STATE_NAME,
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === targetName,
     );
     if (!saveFile) return null;
 
     const scopeId = `snap:game:${game.id}`;
-    const cached = await getCachedDriveFile(scopeId, DRIVE_LIVE_SAVE_STATE_NAME);
+    const cached = await getCachedDriveFile(scopeId, targetName);
     if (cached && isCacheFresh(cached, saveFile)) {
       onProgress?.(cached.bytes.byteLength, cached.bytes.byteLength);
       return cached.bytes.slice().buffer;
@@ -1285,7 +1289,7 @@ export async function loadDriveGameSaveState(
     const bytes = await downloadDriveFileBytes(saveFile.id, onProgress);
     await putCachedDriveFile({
       scopeId,
-      relPath: DRIVE_LIVE_SAVE_STATE_NAME,
+      relPath: targetName,
       fileId: saveFile.id,
       md5Checksum: saveFile.md5Checksum,
       modifiedTime: saveFile.modifiedTime,
@@ -1294,7 +1298,7 @@ export async function loadDriveGameSaveState(
     });
     return bytes.buffer as ArrayBuffer;
   } catch (err) {
-    console.warn("[Drive] Failed to load save.v86state.gz:", err);
+    console.warn("[Drive] Failed to load slot snapshot:", err);
     return null;
   }
 }
@@ -1303,19 +1307,21 @@ export async function saveDriveGameSaveState(
   game: WindowsGameConfig,
   bytes: Uint8Array,
   onProgress?: (loaded: number, total: number) => void,
+  slot = 0,
 ): Promise<DriveFileMeta> {
   await ensureValidAccessToken(15 * 60_000);
   const folderId = await resolveDriveGameFolderId(game);
   const stateDir = await findOrCreateDriveFolder(".state", folderId);
   const children = await listDriveChildren(stateDir.id);
+  const targetName = driveSlotFileName(slot);
   const existing = children.find(
-    (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_LIVE_SAVE_STATE_NAME,
+    (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === targetName,
   );
   const meta = existing
     ? await updateDriveFileBytes(existing.id, bytes, "application/gzip", onProgress)
     : await uploadNewDriveFile(
         stateDir.id,
-        DRIVE_LIVE_SAVE_STATE_NAME,
+        targetName,
         bytes,
         "application/gzip",
         onProgress,
@@ -1323,7 +1329,7 @@ export async function saveDriveGameSaveState(
 
   await putCachedDriveFile({
     scopeId: `snap:game:${game.id}`,
-    relPath: DRIVE_LIVE_SAVE_STATE_NAME,
+    relPath: targetName,
     fileId: meta.id,
     md5Checksum: meta.md5Checksum,
     modifiedTime: meta.modifiedTime,
@@ -1333,22 +1339,96 @@ export async function saveDriveGameSaveState(
   return meta;
 }
 
-export async function deleteDriveGameSaveState(game: WindowsGameConfig): Promise<void> {
+export async function deleteDriveGameSaveState(
+  game: WindowsGameConfig,
+  slot = 0,
+): Promise<void> {
   try {
     const folderId = await resolveDriveGameFolderId(game);
     const stateDir = await findDriveFolderByName(".state", folderId);
+    const targetName = driveSlotFileName(slot);
     if (stateDir) {
       const children = await listDriveChildren(stateDir.id);
       const existing = children.find(
-        (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_LIVE_SAVE_STATE_NAME,
+        (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === targetName,
       );
       if (existing) {
         await deleteDriveFile(existing.id);
       }
     }
-    await deleteCachedDriveFile(`snap:game:${game.id}`, DRIVE_LIVE_SAVE_STATE_NAME);
+    await deleteCachedDriveFile(`snap:game:${game.id}`, targetName);
   } catch {
     // Non-fatal cleanup error
+  }
+}
+
+export async function loadDriveGameSlotsManifest(
+  game: WindowsGameConfig,
+): Promise<Record<string, { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }>> {
+  const out: Record<
+    string,
+    { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }
+  > = {};
+  try {
+    await ensureValidAccessToken(15 * 60_000);
+    const folderId = await resolveDriveGameFolderId(game);
+    const stateDir = await findDriveFolderByName(".state", folderId);
+    if (!stateDir) return out;
+    const children = await listDriveChildren(stateDir.id);
+    const manifestFile = children.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === "slots.json",
+    );
+    if (manifestFile) {
+      try {
+        const raw = await downloadDriveFileBytes(manifestFile.id);
+        Object.assign(out, JSON.parse(new TextDecoder("utf-8").decode(raw)));
+      } catch {
+        // ignore malformed manifest
+      }
+    }
+    for (let s = 0; s <= 4; s++) {
+      const targetName = driveSlotFileName(s);
+      const f = children.find(
+        (c) => c.mimeType !== DRIVE_FOLDER_MIME && c.name.toLowerCase() === targetName,
+      );
+      if (f) {
+        const size = Number(f.size) || out[String(s)]?.bytes || 0;
+        const mtime = f.modifiedTime ? Date.parse(f.modifiedTime) : Date.now();
+        if (!out[String(s)]) {
+          out[String(s)] = { slot: s, savedAt: Number.isFinite(mtime) ? mtime : Date.now(), bytes: size };
+        } else {
+          out[String(s)].bytes = size;
+        }
+      } else {
+        delete out[String(s)];
+      }
+    }
+  } catch (err) {
+    console.warn("[Drive] Failed to load slots.json:", err);
+  }
+  return out;
+}
+
+export async function saveDriveGameSlotsManifest(
+  game: WindowsGameConfig,
+  manifest: Record<string, { slot: number; savedAt: number; bytes: number; thumbDataUrl?: string }>,
+): Promise<void> {
+  try {
+    await ensureValidAccessToken(15 * 60_000);
+    const folderId = await resolveDriveGameFolderId(game);
+    const stateDir = await findOrCreateDriveFolder(".state", folderId);
+    const children = await listDriveChildren(stateDir.id);
+    const existing = children.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === "slots.json",
+    );
+    const payload = new TextEncoder().encode(JSON.stringify(manifest));
+    if (existing) {
+      await updateDriveFileBytes(existing.id, payload, "application/json");
+    } else {
+      await uploadNewDriveFile(stateDir.id, "slots.json", payload, "application/json");
+    }
+  } catch (err) {
+    console.warn("[Drive] Failed to save slots.json:", err);
   }
 }
 

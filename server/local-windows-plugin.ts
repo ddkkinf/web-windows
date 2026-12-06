@@ -940,14 +940,17 @@ export function localWindowsPlugin(customGamesDir?: string): Plugin {
         return;
       }
 
-      // GET / PUT / DELETE /save-state -> compact delta-gzipped live save snapshot (.state/save.v86state.gz)
+      // GET / PUT / DELETE /save-state?slot=0..4 -> compact delta-gzipped live save snapshot
       if (action === "save-state") {
         if (!fs.statSync(targetPath).isDirectory()) {
           sendJson(res, 400, { error: "Save state requires a game directory" });
           return;
         }
+        const rawSlot = Number(parsedUrl.searchParams.get("slot") || "0");
+        const slot = Number.isInteger(rawSlot) && rawSlot >= 0 && rawSlot <= 9 ? rawSlot : 0;
+        const fileName = slot === 0 ? "save.v86state.gz" : `slot-${slot}.v86state.gz`;
         const stateDir = path.join(targetPath, ".state");
-        const savePath = path.join(stateDir, "save.v86state.gz");
+        const savePath = path.join(stateDir, fileName);
 
         if (req.method === "GET") {
           if (!fs.existsSync(savePath)) {
@@ -966,6 +969,7 @@ export function localWindowsPlugin(customGamesDir?: string): Plugin {
           fs.renameSync(tmp, savePath);
           sendJson(res, 200, {
             ok: true,
+            slot,
             bytes: body.byteLength,
             savedPath: formatDisplayPath(savePath),
           });
@@ -976,6 +980,47 @@ export function localWindowsPlugin(customGamesDir?: string): Plugin {
           if (fs.existsSync(savePath)) {
             fs.unlinkSync(savePath);
           }
+          sendJson(res, 200, { ok: true, slot });
+          return;
+        }
+      }
+
+      // GET / PUT /save-slots -> snapshot slot manifest (.state/slots.json)
+      if (action === "save-slots") {
+        if (!fs.statSync(targetPath).isDirectory()) {
+          sendJson(res, 400, { error: "Not a directory" });
+          return;
+        }
+        const stateDir = path.join(targetPath, ".state");
+        const manifestPath = path.join(stateDir, "slots.json");
+
+        if (req.method === "GET") {
+          const manifest = readJsonIfExists<Record<string, any>>(manifestPath) ?? {};
+          // Reconcile against actual files on disk
+          for (let s = 0; s <= 4; s++) {
+            const fname = s === 0 ? "save.v86state.gz" : `slot-${s}.v86state.gz`;
+            const fpath = path.join(stateDir, fname);
+            if (fs.existsSync(fpath)) {
+              const st = fs.statSync(fpath);
+              if (!manifest[String(s)]) {
+                manifest[String(s)] = { slot: s, savedAt: Math.round(st.mtimeMs), bytes: st.size };
+              } else {
+                manifest[String(s)].bytes = st.size;
+              }
+            } else {
+              delete manifest[String(s)];
+            }
+          }
+          sendJson(res, 200, manifest);
+          return;
+        }
+
+        if (req.method === "PUT") {
+          fs.mkdirSync(stateDir, { recursive: true });
+          const body = await readRequestBody(req);
+          const tmp = `${manifestPath}.tmp.${process.pid}.${Date.now()}`;
+          fs.writeFileSync(tmp, body);
+          fs.renameSync(tmp, manifestPath);
           sendJson(res, 200, { ok: true });
           return;
         }

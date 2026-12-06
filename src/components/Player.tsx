@@ -55,27 +55,33 @@ function inspectV86StateHeader(stateBuf: ArrayBuffer): {
 
 import {
   LaunchSession,
+  deleteLocalGameSaveState,
   fetchLocalGameBundle,
   formatBytes,
   loadLocalGameSaveState,
+  loadLocalGameSlotsManifest,
   loadLocalGameSnapshot,
   loadLocalOsSnapshot,
   resetLocalWindowsFiles,
   saveLocalGameSaveState,
+  saveLocalGameSlotsManifest,
   saveLocalOsSnapshot,
   uploadLocalWindowsFile,
 } from "../config/catalog";
 import {
+  deleteBrowserGameSaveState,
   getBrowserGameCdromFile,
   getBrowserGameDirHandle,
   getBrowserGameStandaloneDiskFile,
   getBrowserOsFile,
   loadBrowserGameSaveState,
+  loadBrowserGameSlotsManifest,
   loadBrowserGameSnapshot,
   loadBrowserOsSnapshot,
   readBrowserGameFolderFiles,
   resetBrowserGameFiles,
   saveBrowserGameSaveState,
+  saveBrowserGameSlotsManifest,
   saveBrowserOsSnapshot,
   writeBrowserGameFile,
 } from "../fs/browser-local-dir";
@@ -87,8 +93,9 @@ import {
   buildFat16DiskImage,
   diffFat16BufferFast,
 } from "../fs/fat16-image";
-import { loadIdbSnapshot, saveIdbSnapshot } from "../fs/state-storage";
+import { deleteIdbSnapshot, loadIdbSnapshot, saveIdbSnapshot } from "../fs/state-storage";
 import {
+  SnapshotSlotsManifest,
   extractBaseHdbFromV86State,
   packLiveSnapshot,
   unpackLiveSnapshot,
@@ -108,17 +115,67 @@ import { ensureValidAccessToken } from "../sources/google-drive/auth";
 import {
   DRIVE_ASYNC_DISK_CHUNK_SIZE,
   DriveDiskStreamMeta,
+  deleteDriveGameSaveState,
   installDriveDiskXhrBridge,
   loadDriveGameSaveState,
+  loadDriveGameSlotsManifest,
   loadDriveGameSnapshot,
   loadDriveOsSnapshot,
   readDriveGameFolderFiles,
   resetDriveGameFiles,
   resolveDriveCdAudioTrackUrl,
   saveDriveGameSaveState,
+  saveDriveGameSlotsManifest,
   saveDriveOsSnapshot,
   writeDriveGameFile,
 } from "../sources/google-drive-windows";
+
+const SNAPSHOT_SLOTS = [0, 1, 2, 3, 4] as const;
+const ACTIVE_SLOT_STORAGE_KEY = "web-windows:active-snapshot-slot";
+
+function loadSavedActiveSlot(): number {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_SLOT_STORAGE_KEY);
+    const val = raw !== null ? Number(raw) : NaN;
+    if (Number.isInteger(val) && val >= 0 && val <= 4) return val;
+  } catch {
+    // ignore
+  }
+  return 1; // Default hotkey slot = Slot 1 (keeps Slot 0 dedicated to auto-saves)
+}
+
+function formatSlotName(slot: number): string {
+  return slot === 0 ? "자동 슬롯" : `슬롯 ${slot}`;
+}
+
+function formatSlotShortBadge(slot: number): string {
+  return slot === 0 ? "A" : String(slot);
+}
+
+function formatSlotDate(ts: number): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  return `${mm}/${dd} ${hh}:${mi}`;
+}
+
+function captureSlotThumbnail(canvas: HTMLCanvasElement | null): string | undefined {
+  if (!canvas || canvas.width <= 0 || canvas.height <= 0) return undefined;
+  try {
+    const tmp = document.createElement("canvas");
+    tmp.width = 160;
+    tmp.height = 120;
+    const ctx = tmp.getContext("2d");
+    if (!ctx) return undefined;
+    ctx.drawImage(canvas, 0, 0, tmp.width, tmp.height);
+    return tmp.toDataURL("image/jpeg", 0.65);
+  } catch {
+    return undefined;
+  }
+}
 
 const GAME_EXIT_COM1_TOKEN = "__WEBWIN_GAME_EXIT__";
 
@@ -263,6 +320,11 @@ export function Player({ session, onExit }: PlayerProps) {
   const driveStreamIdleTimerRef = useRef<number | null>(null);
 
   const [menuOpen, setMenuOpen] = useState<boolean>(false);
+  const [slotsOpen, setSlotsOpen] = useState<boolean>(false);
+  const [activeSlot, setActiveSlot] = useState<number>(loadSavedActiveSlot);
+  const activeSlotRef = useRef<number>(activeSlot);
+  const [slotsManifest, setSlotsManifest] = useState<SnapshotSlotsManifest>({});
+  const slotsManifestRef = useRef<SnapshotSlotsManifest>({});
   const [isPaused, setIsPaused] = useState<boolean>(false);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const isMutedRef = useRef<boolean>(false);
@@ -568,7 +630,7 @@ export function Player({ session, onExit }: PlayerProps) {
         //    - Keeps `baseHdbRef` from `quick.v86state` so every subsequent save is a tiny delta (~14–23MB).
         let restoredGameSnapshot = false;
         let snapshotHasHdb = false;
-        let restoredFromLiveSave = false;
+        let restoredFromSlot: number | null = null;
 
         if (restoreSnapshot) {
           setStatusMessage("⚡ 저장된 스냅샷 불러오는 중...");
@@ -597,31 +659,55 @@ export function Player({ session, onExit }: PlayerProps) {
                 return loadIdbSnapshot(`game:${game.id}`);
               };
 
-              // Try loading compact live save-state (save.v86state.gz) first
+              // Load slot manifest so we can populate the Slots panel and resume the most recently saved slot
+              let manifest: SnapshotSlotsManifest = {};
+              if (game.sourceType === "local-dir") {
+                manifest = await loadLocalGameSlotsManifest(game.id);
+              } else if (game.sourceType === "browser-dir") {
+                manifest = await loadBrowserGameSlotsManifest(game.id);
+              } else if (game.sourceType === "google-drive") {
+                setStatusMessage("☁️ Google Drive 스냅샷 슬롯 확인 중...");
+                manifest = await loadDriveGameSlotsManifest(game);
+              }
+              if (cancelled) return;
+              slotsManifestRef.current = manifest;
+              setSlotsManifest(manifest);
+
+              // Pick the most recently saved slot across 0..4 (or try slot 0 as legacy fallback)
+              const sortedSlots = Object.values(manifest)
+                .filter((m) => m && typeof m.slot === "number")
+                .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+              const preferredSlot = sortedSlots.length > 0 ? sortedSlots[0].slot : 0;
+
               let packedSaveBuf: ArrayBuffer | null = null;
               if (game.sourceType === "local-dir") {
-                packedSaveBuf = await loadLocalGameSaveState(game.id);
+                packedSaveBuf = await loadLocalGameSaveState(game.id, preferredSlot);
               } else if (game.sourceType === "browser-dir") {
-                packedSaveBuf = await loadBrowserGameSaveState(game.id);
+                packedSaveBuf = await loadBrowserGameSaveState(game.id, preferredSlot);
               } else if (game.sourceType === "google-drive") {
-                setStatusMessage("☁️ Google Drive 최신 세이브 스냅샷 확인 중...");
-                packedSaveBuf = await loadDriveGameSaveState(game, (loaded, total) => {
-                  if (total > 0) {
-                    const pct = Math.min(100, Math.round((loaded / total) * 100));
-                    setProgressPct(35 + Math.round((loaded / total) * 35));
-                    setStatusMessage(
-                      `☁️ Google Drive 세이브 스냅샷 다운로드 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
-                    );
-                  }
-                });
+                if (sortedSlots.length > 0 || preferredSlot === 0) {
+                  packedSaveBuf = await loadDriveGameSaveState(
+                    game,
+                    (loaded, total) => {
+                      if (total > 0) {
+                        const pct = Math.min(100, Math.round((loaded / total) * 100));
+                        setProgressPct(35 + Math.round((loaded / total) * 35));
+                        setStatusMessage(
+                          `☁️ Google Drive ${formatSlotName(preferredSlot)} 다운로드 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
+                        );
+                      }
+                    },
+                    preferredSlot,
+                  );
+                }
               } else {
-                packedSaveBuf = await loadIdbSnapshot(`game-save:${game.id}`);
+                packedSaveBuf = await loadIdbSnapshot(`game-save:${game.id}:${preferredSlot}`);
               }
 
               if (cancelled) return;
 
               if (packedSaveBuf && packedSaveBuf.byteLength > 0) {
-                setStatusMessage("⚡ 경량 세이브 스냅샷 압축 해제 중...");
+                setStatusMessage(`⚡ ${formatSlotName(preferredSlot)} 압축 해제 중...`);
                 try {
                   stateBuf = await unpackLiveSnapshot(packedSaveBuf, async () => {
                     if (baseHdbRef.current) return baseHdbRef.current;
@@ -631,7 +717,7 @@ export function Player({ session, onExit }: PlayerProps) {
                     baseHdbRef.current = extracted;
                     return extracted;
                   });
-                  restoredFromLiveSave = true;
+                  restoredFromSlot = preferredSlot;
                 } catch (unpackErr) {
                   console.warn("Live save-state unpack failed, falling back to quick.v86state:", unpackErr);
                   stateBuf = null;
@@ -946,8 +1032,11 @@ export function Player({ session, onExit }: PlayerProps) {
           fitScreen();
           finalizeAfterLoad();
 
-          if (restoredFromLiveSave) {
-            showToast("⚡ 저장된 세이브 스냅샷으로 즉시 이어서 시작했습니다", 2600);
+          if (restoredFromSlot !== null) {
+            showToast(
+              `⚡ ${formatSlotName(restoredFromSlot)}에서 즉시 이어서 시작 (F5 저장 · F9 로드 · F8 슬롯)`,
+              3200,
+            );
           }
         });
 
@@ -1085,13 +1174,54 @@ export function Player({ session, onExit }: PlayerProps) {
     return { safe: true };
   }, [game, getLiveHdbBuffer]);
 
+  const persistSlotsManifest = useCallback(
+    async (next: SnapshotSlotsManifest) => {
+      slotsManifestRef.current = next;
+      setSlotsManifest(next);
+      if (!game) return;
+      try {
+        if (game.sourceType === "local-dir") {
+          await saveLocalGameSlotsManifest(game.id, next);
+        } else if (game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
+          await saveBrowserGameSlotsManifest(game.id, next);
+        } else if (game.sourceType === "google-drive") {
+          await saveDriveGameSlotsManifest(game, next);
+        }
+      } catch {
+        // Non-fatal manifest persist error
+      }
+    },
+    [game],
+  );
+
+  const selectActiveSlot = useCallback(
+    (slot: number, announce = true) => {
+      const clamped = ((slot % 5) + 5) % 5;
+      activeSlotRef.current = clamped;
+      setActiveSlot(clamped);
+      try {
+        window.localStorage.setItem(ACTIVE_SLOT_STORAGE_KEY, String(clamped));
+      } catch {
+        // ignore
+      }
+      if (announce) {
+        const meta = slotsManifestRef.current[String(clamped)];
+        const status = meta ? `저장됨 · ${formatSlotDate(meta.savedAt)}` : "비어 있음";
+        showToast(`🎯 ${formatSlotName(clamped)} 선택 (${status}) · F5 저장 / F9 로드`, 2200);
+      }
+    },
+    [showToast],
+  );
+
   /**
-   * Capture & save a compact delta-gzipped live game snapshot (`.state/save.v86state.gz`),
+   * Capture & save a compact delta-gzipped live game snapshot into `slot` (0 = auto, 1..4 = manual),
    * leaving `.state/quick.v86state` untouched and refusing to overwrite if the game has exited.
    */
   const saveLiveGameSnapshotInternal = useCallback(
-    async (opts?: { isAuto?: boolean; label?: string }): Promise<boolean> => {
+    async (opts?: { slot?: number; isAuto?: boolean; label?: string }): Promise<boolean> => {
       const isAuto = opts?.isAuto ?? false;
+      const slot = opts?.slot ?? (isAuto ? 0 : activeSlotRef.current);
+      const slotLabel = formatSlotName(slot);
       const emu = emulatorRef.current;
       if (!emu || !game) return false;
 
@@ -1110,7 +1240,7 @@ export function Player({ session, onExit }: PlayerProps) {
       const run = (async (): Promise<boolean> => {
         if (!isAuto) {
           setIsBusyAction(true);
-          showToast("⚡ 경량 스냅샷 압축 및 저장 중...", 10000);
+          showToast(`⚡ ${slotLabel} 저장 중...`, 10000);
         }
         try {
           // Re-check safety immediately before capturing state
@@ -1120,47 +1250,65 @@ export function Player({ session, onExit }: PlayerProps) {
             return false;
           }
 
+          const canvas = screenContainerRef.current?.querySelector("canvas") as HTMLCanvasElement | null;
+          const thumbDataUrl = captureSlotThumbnail(canvas);
           const stateBuf = await emu.save_state();
           const packed = await packLiveSnapshot(stateBuf, baseHdbRef.current);
           const sizeStr = formatBytes(packed.bytes.byteLength);
 
           if (game.sourceType === "local-dir") {
-            await saveLocalGameSaveState(game.id, packed.bytes);
+            await saveLocalGameSaveState(game.id, packed.bytes, slot);
             showToast(
               isAuto
-                ? `⚡ 세이브 자동 스냅샷 저장 (${sizeStr}${opts?.label ? ` · ${opts.label}` : ""})`
-                : `⚡ 경량 스냅샷 저장 완료 (${sizeStr})`,
+                ? `⚡ ${slotLabel} 자동 저장 (${sizeStr}${opts?.label ? ` · ${opts.label}` : ""})`
+                : `⚡ ${slotLabel} 저장 완료 (${sizeStr})`,
               3000,
             );
           } else if (game.sourceType === "google-drive") {
-            await saveDriveGameSaveState(game, packed.bytes, (loaded, total) => {
-              if (!isAuto && total > 0) {
-                const pct = Math.min(100, Math.round((loaded / total) * 100));
-                showToast(`☁️ Google Drive 경량 스냅샷 업로드 중... (${pct}%)`, 15000);
-              }
-            });
+            await saveDriveGameSaveState(
+              game,
+              packed.bytes,
+              (loaded, total) => {
+                if (!isAuto && total > 0) {
+                  const pct = Math.min(100, Math.round((loaded / total) * 100));
+                  showToast(`☁️ Drive ${slotLabel} 업로드 중... (${pct}%)`, 15000);
+                }
+              },
+              slot,
+            );
             showToast(
               isAuto
-                ? `☁️ Drive 경량 스냅샷 자동 동기화 (${sizeStr}${opts?.label ? ` · ${opts.label}` : ""})`
-                : `☁️ Google Drive 경량 스냅샷 저장 완료 (${sizeStr})`,
+                ? `☁️ Drive ${slotLabel} 자동 동기화 (${sizeStr}${opts?.label ? ` · ${opts.label}` : ""})`
+                : `☁️ Drive ${slotLabel} 저장 완료 (${sizeStr})`,
               3200,
             );
           } else if (game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
-            await saveBrowserGameSaveState(game.id, packed.bytes);
+            await saveBrowserGameSaveState(game.id, packed.bytes, slot);
             showToast(
               isAuto
-                ? `⚡ 세이브 자동 스냅샷 저장 (${sizeStr})`
-                : `⚡ 경량 스냅샷 로컬 저장 완료 (${sizeStr})`,
+                ? `⚡ ${slotLabel} 자동 저장 (${sizeStr})`
+                : `⚡ ${slotLabel} 로컬 저장 완료 (${sizeStr})`,
               3000,
             );
           } else {
-            await saveIdbSnapshot(`game-save:${game.id}`, packed.bytes.slice().buffer);
-            showToast(`⚡ 경량 스냅샷 브라우저 저장 완료 (${sizeStr})`, 3000);
+            await saveIdbSnapshot(`game-save:${game.id}:${slot}`, packed.bytes.slice().buffer);
+            showToast(`⚡ ${slotLabel} 브라우저 저장 완료 (${sizeStr})`, 3000);
           }
+
+          const nextManifest: SnapshotSlotsManifest = {
+            ...slotsManifestRef.current,
+            [String(slot)]: {
+              slot,
+              savedAt: Date.now(),
+              bytes: packed.bytes.byteLength,
+              thumbDataUrl,
+            },
+          };
+          await persistSlotsManifest(nextManifest);
           return true;
         } catch (err) {
           showToast(
-            `스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`,
+            `${slotLabel} 저장 실패: ${err instanceof Error ? err.message : "오류"}`,
             3500,
           );
           return false;
@@ -1178,7 +1326,7 @@ export function Player({ session, onExit }: PlayerProps) {
         }
       }
     },
-    [game, isSafeToSnapshotGame, showToast],
+    [game, isSafeToSnapshotGame, persistSlotsManifest, showToast],
   );
 
   /**
@@ -1274,9 +1422,10 @@ export function Player({ session, onExit }: PlayerProps) {
             return changed.length;
           }
 
-          // Automatically capture compact delta-gzip live snapshot while game is still active
+          // Automatically capture compact delta-gzip live snapshot into Slot 0 while game is still active
           if (!skipSnapshot && isSafeToSnapshotGame().safe) {
             const savedSnap = await saveLiveGameSnapshotInternal({
+              slot: 0,
               isAuto: true,
               label: `${names}${suffix}`,
             });
@@ -1465,127 +1614,241 @@ export function Player({ session, onExit }: PlayerProps) {
     }
   }, [game, showToast]);
 
-  const handleSaveSnapshot = useCallback(async () => {
-    const emu = emulatorRef.current;
-    if (!emu || bootPhase !== "running") return;
+  const handleSaveSlot = useCallback(
+    async (slotOverride?: number) => {
+      const emu = emulatorRef.current;
+      if (!emu || bootPhase !== "running") return;
 
-    if (game) {
-      const safety = isSafeToSnapshotGame();
-      if (!safety.safe) {
-        showToast(`⚠️ ${safety.reason || "현재 상태에서는 스냅샷을 저장할 수 없습니다."}`, 3500);
+      if (game) {
+        const targetSlot = slotOverride ?? activeSlotRef.current;
+        const safety = isSafeToSnapshotGame();
+        if (!safety.safe) {
+          showToast(`⚠️ ${safety.reason || "현재 상태에서는 스냅샷을 저장할 수 없습니다."}`, 3500);
+          return;
+        }
+        if (hasDDriveRef.current && baselineReadyRef.current) {
+          await syncSavesInternal({ silentIfNoChange: true, isAuto: true, skipSnapshot: true });
+        }
+        await saveLiveGameSnapshotInternal({ slot: targetSlot, isAuto: false });
         return;
       }
-      // First sync any changed D: save files (skipSnapshot=true so we save snapshot once below)
-      if (hasDDriveRef.current && baselineReadyRef.current) {
-        await syncSavesInternal({ silentIfNoChange: true, isAuto: true, skipSnapshot: true });
-      }
-      await saveLiveGameSnapshotInternal({ isAuto: false });
-      return;
-    }
 
-    if (osImage) {
-      setIsBusyAction(true);
-      showToast("⚡ OS 부팅 스냅샷 저장 중...", 10000);
-      try {
-        const stateBuf = await emu.save_state();
-        if (osImage.sourceType === "local-server") {
-          const res = await saveLocalOsSnapshot(osImage.fileName, stateBuf);
-          showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(res.bytes)}) — 다음부터 1초 부팅!`);
-        } else if (osImage.sourceType === "google-drive") {
-          await saveDriveOsSnapshot(osImage, stateBuf, (loaded, total) => {
-            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-            showToast(`☁️ Google Drive OS 스냅샷 업로드 중... (${pct}%)`, 15000);
-          });
-          showToast(`☁️ Google Drive OS 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
-        } else if (osImage.sourceType === "browser-dir") {
-          await saveBrowserOsSnapshot(osImage.fileName, stateBuf);
-          showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
-        } else {
-          await saveIdbSnapshot(`os:${osImage.fileName}`, stateBuf);
-          showToast(`⚡ OS 스냅샷 브라우저 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+      if (osImage) {
+        setIsBusyAction(true);
+        showToast("⚡ OS 부팅 스냅샷 저장 중...", 10000);
+        try {
+          const stateBuf = await emu.save_state();
+          if (osImage.sourceType === "local-server") {
+            const res = await saveLocalOsSnapshot(osImage.fileName, stateBuf);
+            showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(res.bytes)}) — 다음부터 1초 부팅!`);
+          } else if (osImage.sourceType === "google-drive") {
+            await saveDriveOsSnapshot(osImage, stateBuf, (loaded, total) => {
+              const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+              showToast(`☁️ Google Drive OS 스냅샷 업로드 중... (${pct}%)`, 15000);
+            });
+            showToast(`☁️ Google Drive OS 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+          } else if (osImage.sourceType === "browser-dir") {
+            await saveBrowserOsSnapshot(osImage.fileName, stateBuf);
+            showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+          } else {
+            await saveIdbSnapshot(`os:${osImage.fileName}`, stateBuf);
+            showToast(`⚡ OS 스냅샷 브라우저 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+          }
+        } catch (err) {
+          showToast(`스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`, 3500);
+        } finally {
+          setIsBusyAction(false);
         }
+      }
+    },
+    [bootPhase, game, osImage, isSafeToSnapshotGame, saveLiveGameSnapshotInternal, showToast, syncSavesInternal],
+  );
+
+  const handleSaveSnapshot = useCallback(async () => {
+    await handleSaveSlot(activeSlotRef.current);
+  }, [handleSaveSlot]);
+
+  /**
+   * Load a specific snapshot slot (0..4, or -1 for clean initial title-screen `quick.v86state`).
+   */
+  const handleLoadSlot = useCallback(
+    async (slotOverride?: number) => {
+      const emu = emulatorRef.current;
+      if (!emu || bootPhase !== "running") return;
+      const targetSlot = slotOverride ?? activeSlotRef.current;
+      const label = targetSlot === -1 ? "초기 타이틀 스냅샷" : formatSlotName(targetSlot);
+
+      setIsBusyAction(true);
+      showToast(`⏪ ${label} 복원 중...`, 10000);
+      try {
+        let stateBuf: ArrayBuffer | null = null;
+        if (game) {
+          const loadBaseQuick = async (): Promise<ArrayBuffer | null> => {
+            if (game.sourceType === "local-dir") return loadLocalGameSnapshot(game.id);
+            if (game.sourceType === "google-drive") return loadDriveGameSnapshot(game);
+            if (game.sourceType === "browser-dir") return loadBrowserGameSnapshot(game.id);
+            return loadIdbSnapshot(`game:${game.id}`);
+          };
+
+          if (targetSlot === -1) {
+            stateBuf = await loadBaseQuick();
+          } else {
+            let packedSave: ArrayBuffer | null = null;
+            if (game.sourceType === "local-dir") {
+              packedSave = await loadLocalGameSaveState(game.id, targetSlot);
+            } else if (game.sourceType === "google-drive") {
+              packedSave = await loadDriveGameSaveState(game, undefined, targetSlot);
+            } else if (game.sourceType === "browser-dir") {
+              packedSave = await loadBrowserGameSaveState(game.id, targetSlot);
+            } else {
+              packedSave = await loadIdbSnapshot(`game-save:${game.id}:${targetSlot}`);
+            }
+
+            if (!packedSave) {
+              showToast(`${label}에 저장된 스냅샷이 없습니다 (F5로 먼저 저장하세요)`, 2600);
+              return;
+            }
+
+            stateBuf = await unpackLiveSnapshot(packedSave, async () => {
+              if (baseHdbRef.current) return baseHdbRef.current;
+              const base = await loadBaseQuick();
+              if (!base) return null;
+              baseHdbRef.current = extractBaseHdbFromV86State(base);
+              return baseHdbRef.current;
+            });
+          }
+        } else if (osImage) {
+          if (osImage.sourceType === "local-server") {
+            stateBuf = await loadLocalOsSnapshot(osImage.fileName);
+          } else if (osImage.sourceType === "google-drive") {
+            stateBuf = await loadDriveOsSnapshot(osImage);
+          } else if (osImage.sourceType === "browser-dir") {
+            stateBuf = await loadBrowserOsSnapshot(osImage.fileName);
+          } else {
+            stateBuf = await loadIdbSnapshot(`os:${osImage.fileName}`);
+          }
+        }
+
+        if (!stateBuf) {
+          showToast(`${label}을 찾을 수 없습니다.`);
+          return;
+        }
+
+        await emu.restore_state(stateBuf);
+        if (hasDDriveRef.current) {
+          const liveBuf = getLiveHdbBuffer();
+          if (liveBuf && liveBuf.byteLength > 512) {
+            try {
+              baselineFilesRef.current = buildFat16BaselineFromBuffer(liveBuf);
+              baselineReadyRef.current = true;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (virtualCdAudioRef.current) {
+          virtualCdAudioRef.current.attach(emu);
+          if (virtualCdIsoRef.current) {
+            virtualCdAudioRef.current.ensureCdromInserted(emu, virtualCdIsoRef.current);
+          }
+        }
+        const emuAny: any = emu;
+        const sb16 = emuAny?.v86?.cpu?.devices?.sb16;
+        if (sb16 && typeof sb16.sampling_rate === "number" && sb16.sampling_rate > 0) {
+          emuAny?.bus?.send?.("dac-tell-sampling-rate", sb16.sampling_rate);
+        }
+        showToast(`⏪ ${label} 즉시 복원 완료!`, 2400);
       } catch (err) {
-        showToast(`스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`, 3500);
+        showToast(
+          `${label} 복원 실패: ${err instanceof Error ? err.message : "저장된 스냅샷 없음"}`,
+          3200,
+        );
       } finally {
         setIsBusyAction(false);
       }
-    }
-  }, [bootPhase, game, osImage, isSafeToSnapshotGame, saveLiveGameSnapshotInternal, showToast, syncSavesInternal]);
+    },
+    [bootPhase, game, osImage, getLiveHdbBuffer, showToast],
+  );
 
   const handleLoadSnapshot = useCallback(async () => {
-    const emu = emulatorRef.current;
-    if (!emu || bootPhase !== "running") return;
+    await handleLoadSlot(activeSlotRef.current);
+  }, [handleLoadSlot]);
 
-    setIsBusyAction(true);
-    showToast("⚡ 저장된 스냅샷 복원 중...", 10000);
-    try {
-      let stateBuf: ArrayBuffer | null = null;
-      if (game) {
-        const loadBaseQuick = async (): Promise<ArrayBuffer | null> => {
-          if (game.sourceType === "local-dir") return loadLocalGameSnapshot(game.id);
-          if (game.sourceType === "google-drive") return loadDriveGameSnapshot(game);
-          if (game.sourceType === "browser-dir") return loadBrowserGameSnapshot(game.id);
-          return loadIdbSnapshot(`game:${game.id}`);
-        };
-        let packedSave: ArrayBuffer | null = null;
-        if (game.sourceType === "local-dir") packedSave = await loadLocalGameSaveState(game.id);
-        else if (game.sourceType === "google-drive") packedSave = await loadDriveGameSaveState(game);
-        else if (game.sourceType === "browser-dir") packedSave = await loadBrowserGameSaveState(game.id);
-        else packedSave = await loadIdbSnapshot(`game-save:${game.id}`);
-
-        if (packedSave) {
-          stateBuf = await unpackLiveSnapshot(packedSave, async () => {
-            if (baseHdbRef.current) return baseHdbRef.current;
-            const base = await loadBaseQuick();
-            if (!base) return null;
-            baseHdbRef.current = extractBaseHdbFromV86State(base);
-            return baseHdbRef.current;
-          });
+  const handleDeleteSlot = useCallback(
+    async (slot: number) => {
+      if (!game) return;
+      const label = formatSlotName(slot);
+      if (!confirm(`${label}의 스냅샷을 삭제하시겠습니까?`)) return;
+      setIsBusyAction(true);
+      try {
+        if (game.sourceType === "local-dir") {
+          await deleteLocalGameSaveState(game.id, slot);
+        } else if (game.sourceType === "google-drive") {
+          await deleteDriveGameSaveState(game, slot);
+        } else if (game.sourceType === "browser-dir") {
+          await deleteBrowserGameSaveState(game.id, slot);
         } else {
-          stateBuf = await loadBaseQuick();
+          await deleteIdbSnapshot(`game-save:${game.id}:${slot}`);
         }
-      } else if (osImage) {
-        if (osImage.sourceType === "local-server") {
-          stateBuf = await loadLocalOsSnapshot(osImage.fileName);
-        } else if (osImage.sourceType === "google-drive") {
-          stateBuf = await loadDriveOsSnapshot(osImage);
-        } else if (osImage.sourceType === "browser-dir") {
-          stateBuf = await loadBrowserOsSnapshot(osImage.fileName);
-        } else {
-          stateBuf = await loadIdbSnapshot(`os:${osImage.fileName}`);
-        }
+        const nextManifest: SnapshotSlotsManifest = { ...slotsManifestRef.current };
+        delete nextManifest[String(slot)];
+        await persistSlotsManifest(nextManifest);
+        showToast(`🗑️ ${label} 삭제 완료`, 2200);
+      } catch (err) {
+        showToast(`삭제 실패: ${err instanceof Error ? err.message : "오류"}`);
+      } finally {
+        setIsBusyAction(false);
       }
+    },
+    [game, persistSlotsManifest, showToast],
+  );
 
-      if (!stateBuf) {
-        showToast("저장된 스냅샷이 없습니다.");
-        return;
-      }
+  // Global snapshot hotkeys (capture phase so they work even with Pointer Lock and prevent F5 reload):
+  //   F5 = Quick Save active slot | F9 = Quick Load active slot
+  //   F6 / F7 = Prev / Next slot  | F8 = Toggle Save-State Slots panel
+  useEffect(() => {
+    if (!game || bootPhase !== "running") return;
+    const onHotkeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
 
-      await emu.restore_state(stateBuf);
-      if (hasDDriveRef.current) {
-        const liveBuf = getLiveHdbBuffer();
-        if (liveBuf && liveBuf.byteLength > 512) {
-          try {
-            baselineFilesRef.current = buildFat16BaselineFromBuffer(liveBuf);
-            baselineReadyRef.current = true;
-          } catch {
-            // ignore
+      if (e.code === "F5" || e.key === "F5") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        void handleSaveSlot(activeSlotRef.current);
+      } else if (e.code === "F9" || e.key === "F9") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        void handleLoadSlot(activeSlotRef.current);
+      } else if (e.code === "F6" || e.key === "F6") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        selectActiveSlot(activeSlotRef.current - 1, true);
+      } else if (e.code === "F7" || e.key === "F7") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        selectActiveSlot(activeSlotRef.current + 1, true);
+      } else if (e.code === "F8" || e.key === "F8") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setSlotsOpen((open) => {
+          const next = !open;
+          if (next) {
+            setMenuOpen(false);
+            try {
+              if (document.pointerLockElement) document.exitPointerLock?.();
+            } catch {
+              // ignore
+            }
           }
-        }
+          return next;
+        });
       }
-      if (virtualCdAudioRef.current) {
-        virtualCdAudioRef.current.attach(emu);
-        if (virtualCdIsoRef.current) {
-          virtualCdAudioRef.current.ensureCdromInserted(emu, virtualCdIsoRef.current);
-        }
-      }
-      showToast("⚡ 스냅샷 상태로 즉시 복원했습니다!");
-    } catch (err) {
-      showToast(`스냅샷 복원 실패: ${err instanceof Error ? err.message : "저장된 스냅샷 없음"}`, 3200);
-    } finally {
-      setIsBusyAction(false);
-    }
-  }, [bootPhase, game, osImage, getLiveHdbBuffer, showToast]);
+    };
+    window.addEventListener("keydown", onHotkeyDown, true);
+    return () => window.removeEventListener("keydown", onHotkeyDown, true);
+  }, [game, bootPhase, handleSaveSlot, handleLoadSlot, selectActiveSlot]);
 
   const handleSwapCdrom = useCallback(async () => {
     const emu = emulatorRef.current;
@@ -1770,18 +2033,60 @@ export function Player({ session, onExit }: PlayerProps) {
             </button>
           )}
 
-          {/* Quick Save VM Snapshot */}
+          {/* Quick Save VM Snapshot (Active Slot) [F5] */}
           <button
             type="button"
-            class="game__header__item text-sky-300"
+            class="game__header__item relative text-sky-300"
             onClick={handleSaveSnapshot}
             disabled={isBusyAction || bootPhase !== "running"}
-            title="현재 VM 상태 스냅샷 저장 (다음에 1초 복원)"
+            title={
+              game
+                ? `${formatSlotName(activeSlot)}에 스냅샷 저장 [F5]`
+                : "현재 VM 상태 스냅샷 저장 (다음에 1초 복원)"
+            }
           >
             <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
               <path strokeLinecap="round" strokeLinejoin="round" d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
             </svg>
+            {game && (
+              <span class="absolute bottom-0.5 right-0.5 text-[9px] font-mono font-black leading-none px-1 py-0.5 rounded bg-sky-500 text-gray-950">
+                {formatSlotShortBadge(activeSlot)}
+              </span>
+            )}
           </button>
+
+          {/* Quick Load VM Snapshot (Active Slot) [F9] */}
+          {game && (
+            <button
+              type="button"
+              class="game__header__item text-violet-300"
+              onClick={handleLoadSnapshot}
+              disabled={isBusyAction || bootPhase !== "running"}
+              title={`${formatSlotName(activeSlot)}에서 스냅샷 로드 [F9]`}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3" />
+              </svg>
+            </button>
+          )}
+
+          {/* Save-State Slots Panel Toggle [F8] */}
+          {game && (
+            <button
+              type="button"
+              class={`game__header__item ${slotsOpen ? "bg-sky-500/30 text-sky-300" : "text-amber-300"}`}
+              onClick={() => {
+                setMenuOpen(false);
+                setSlotsOpen((o) => !o);
+              }}
+              disabled={bootPhase !== "running"}
+              title="스냅샷 슬롯 관리 [F8] (F6/F7 슬롯 전환)"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M6 6.878V6a2.25 2.25 0 0 1 2.25-2.25h7.5A2.25 2.25 0 0 1 18 6v.878m-12 0c.235-.083.487-.128.75-.128h10.5c.263 0 .515.045.75.128m-12 0A2.25 2.25 0 0 0 4.5 9v.878m13.5-3A2.25 2.25 0 0 1 19.5 9v.878m0 0a2.246 2.246 0 0 0-.75-.128H5.25c-.263 0-.515.045-.75.128m15 0A2.25 2.25 0 0 1 21 12v6a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 18v-6c0-.98.626-1.813 1.5-2.122" />
+              </svg>
+            </button>
+          )}
 
           {/* Mouse Lock */}
           <button
@@ -1901,12 +2206,12 @@ export function Player({ session, onExit }: PlayerProps) {
             disabled={isBusyAction || bootPhase !== "running"}
           >
             <span>⚡</span>
-            <span>{game ? "게임 스냅샷 저장" : "OS 부팅 완료 스냅샷 저장"}</span>
+            <span>{game ? `${formatSlotName(activeSlot)} 저장 (F5)` : "OS 부팅 완료 스냅샷 저장"}</span>
           </button>
 
           <button
             type="button"
-            class="game__header__fns__item"
+            class="game__header__fns__item text-violet-300"
             onClick={() => {
               setMenuOpen(false);
               handleLoadSnapshot();
@@ -1914,8 +2219,23 @@ export function Player({ session, onExit }: PlayerProps) {
             disabled={isBusyAction || bootPhase !== "running"}
           >
             <span>⏪</span>
-            <span>저장된 스냅샷 즉시 복원</span>
+            <span>{game ? `${formatSlotName(activeSlot)} 로드 (F9)` : "저장된 스냅샷 즉시 복원"}</span>
           </button>
+
+          {game && (
+            <button
+              type="button"
+              class="game__header__fns__item text-amber-300"
+              onClick={() => {
+                setMenuOpen(false);
+                setSlotsOpen(true);
+              }}
+              disabled={bootPhase !== "running"}
+            >
+              <span>🗂️</span>
+              <span>스냅샷 슬롯 관리 (F8)</span>
+            </button>
+          )}
 
           {hasDDrive && (
             <>
@@ -2086,6 +2406,7 @@ export function Player({ session, onExit }: PlayerProps) {
         class="game__screen"
         onClick={() => {
           if (menuOpen) setMenuOpen(false);
+          if (slotsOpen) setSlotsOpen(false);
         }}
       >
         {/* v86 Screen Container (must have 1 text <div> and 1 <canvas>) */}
@@ -2191,6 +2512,139 @@ export function Player({ session, onExit }: PlayerProps) {
           <div class="absolute top-3 left-3 z-20 px-3 py-1.5 rounded-lg bg-gray-900/90 border border-sky-500/40 backdrop-blur text-[11px] font-mono text-sky-300 shadow-lg flex items-center gap-2 pointer-events-none">
             <span class="w-2 h-2 rounded-full bg-sky-400 animate-ping" />
             <span>{driveStreamBadge}</span>
+          </div>
+        )}
+
+        {/* Visual Save-State Slots Panel [F8] */}
+        {game && bootPhase === "running" && slotsOpen && (
+          <div
+            class="absolute top-3 left-3 z-30 w-80 max-h-[calc(100%-1.5rem)] overflow-y-auto rounded-xl bg-gray-900/95 border border-gray-700/90 shadow-2xl backdrop-blur-md p-3.5 space-y-2.5 text-gray-100"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="flex items-center justify-between gap-2 pb-2 border-b border-gray-800">
+              <div>
+                <div class="text-xs font-bold text-sky-300 flex items-center gap-1.5">
+                  <span>🗂️</span>
+                  <span>스냅샷 슬롯</span>
+                </div>
+                <div class="text-[10px] font-mono text-gray-400 mt-0.5">
+                  F5 저장 · F9 로드 · F6/F7 슬롯 · F8 닫기
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSlotsOpen(false)}
+                class="text-gray-400 hover:text-white text-xs px-1.5 py-0.5 rounded bg-gray-800 hover:bg-gray-700"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div class="space-y-2">
+              {SNAPSHOT_SLOTS.map((slot) => {
+                const meta = slotsManifest[String(slot)];
+                const isActive = activeSlot === slot;
+                return (
+                  <div
+                    key={slot}
+                    onClick={() => selectActiveSlot(slot, false)}
+                    class={`rounded-lg border p-2 transition-colors cursor-pointer ${
+                      isActive
+                        ? "border-sky-500/80 bg-sky-500/10"
+                        : "border-gray-800 bg-gray-950/70 hover:border-gray-700"
+                    }`}
+                  >
+                    <div class="flex items-center gap-2.5">
+                      {/* Mini thumbnail */}
+                      <div class="w-16 h-12 rounded overflow-hidden bg-gray-900 border border-gray-800 shrink-0 flex items-center justify-center">
+                        {meta?.thumbDataUrl ? (
+                          <img
+                            src={meta.thumbDataUrl}
+                            alt={formatSlotName(slot)}
+                            class="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <span class="text-[10px] font-mono text-gray-600">EMPTY</span>
+                        )}
+                      </div>
+
+                      <div class="min-w-0 flex-1">
+                        <div class="flex items-center gap-1.5">
+                          <span class="text-xs font-bold text-gray-100">
+                            {formatSlotName(slot)}
+                          </span>
+                          {isActive && (
+                            <span class="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-sky-500 text-gray-950">
+                              선택됨
+                            </span>
+                          )}
+                        </div>
+                        <div class="text-[10px] font-mono text-gray-400 truncate mt-0.5">
+                          {meta
+                            ? `${formatSlotDate(meta.savedAt)} · ${formatBytes(meta.bytes)}`
+                            : "저장된 스냅샷 없음"}
+                        </div>
+                        <div class="flex items-center gap-1.5 mt-1.5">
+                          <button
+                            type="button"
+                            disabled={isBusyAction}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectActiveSlot(slot, false);
+                              void handleSaveSlot(slot);
+                            }}
+                            class="px-2 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/35 border border-sky-500/40 text-sky-300 text-[10px] font-semibold disabled:opacity-40"
+                          >
+                            ⚡ 저장
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusyAction || !meta}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              selectActiveSlot(slot, false);
+                              setSlotsOpen(false);
+                              void handleLoadSlot(slot);
+                            }}
+                            class="px-2 py-0.5 rounded bg-violet-500/20 hover:bg-violet-500/35 border border-violet-500/40 text-violet-300 text-[10px] font-semibold disabled:opacity-35"
+                          >
+                            ⏪ 로드
+                          </button>
+                          {meta && (
+                            <button
+                              type="button"
+                              disabled={isBusyAction}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void handleDeleteSlot(slot);
+                              }}
+                              class="ml-auto px-1.5 py-0.5 rounded bg-gray-800 hover:bg-red-900/60 text-gray-400 hover:text-red-300 text-[10px]"
+                              title="슬롯 삭제"
+                            >
+                              🗑️
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div class="pt-2 border-t border-gray-800 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={isBusyAction}
+                onClick={() => {
+                  setSlotsOpen(false);
+                  void handleLoadSlot(-1);
+                }}
+                class="w-full py-1.5 rounded-lg bg-gray-800 hover:bg-gray-700 border border-gray-700 text-[11px] text-gray-200 font-medium transition-colors"
+              >
+                🔄 초기 타이틀 화면으로 복원
+              </button>
+            </div>
           </div>
         )}
 
