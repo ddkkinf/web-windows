@@ -833,18 +833,11 @@ export function Player({ session, onExit }: PlayerProps) {
           setBootPhase("error");
         });
 
-        instance.add_listener("emulator-ready", () => {
+        const finalizeAfterLoad = () => {
           if (cancelled) return;
-          // Attach Google Drive async HTTP Range disk streaming hook BEFORE guest reads disk sectors
-          if (driveDiskVersions.size > 0) {
-            driveDiskCleanupRef.current = attachDriveAsyncDiskHooks(instance, driveDiskVersions);
-          }
+          const emuAny: any = instance;
 
-          setProgressPct(100);
-          setBootPhase("running");
-          fitScreen();
-
-          // Attach virtual Red Book CD-Audio ATAPI handler before guest accesses E:
+          // Attach virtual Red Book CD-Audio ATAPI handler (after restore_state so cdrom state stays intact)
           if (cdAudioCtrl) {
             cdAudioCtrl.attach(instance);
             if (virtualCdIso) {
@@ -853,7 +846,6 @@ export function Player({ session, onExit }: PlayerProps) {
           }
 
           // Ensure Web Audio is unlocked and SB16 DAC sampling rate is synced after snapshot restore
-          const emuAny: any = instance;
           if (!isMutedRef.current) {
             const audioCtx: AudioContext | undefined = emuAny?.speaker_adapter?.audio_context;
             if (audioCtx && audioCtx.state !== "running") {
@@ -871,8 +863,8 @@ export function Player({ session, onExit }: PlayerProps) {
           emuAny?.bus?.send?.("serial0-data-set-ready-input", true);
           emuAny?.bus?.send?.("serial0-clear-to-send-input", true);
 
-          if (snapshotHasHdb) {
-            // Capture fast zero-copy baseline signature immediately after restore_state
+          if (snapshotHasHdb && !baselineReadyRef.current) {
+            // Capture fast zero-copy baseline signature AFTER restore_state has swapped in the full D: buffer
             const liveBuf = getLiveHdbBuffer();
             if (liveBuf && liveBuf.byteLength > 512) {
               try {
@@ -883,11 +875,29 @@ export function Player({ session, onExit }: PlayerProps) {
               }
             }
           }
+        };
+
+        instance.add_listener("emulator-ready", () => {
+          if (cancelled) return;
+          // Attach Google Drive async HTTP Range disk streaming hook BEFORE restore_state / guest disk reads
+          if (driveDiskVersions.size > 0) {
+            driveDiskCleanupRef.current = attachDriveAsyncDiskHooks(instance, driveDiskVersions);
+          }
+
+          setProgressPct(100);
+          setBootPhase("running");
+          fitScreen();
+          finalizeAfterLoad();
 
           if (freshSaveReasonNames.length > 0) {
             const preview = freshSaveReasonNames.slice(0, 2).join(", ");
             showToast(`💾 최신 세이브(${preview})를 반영해 시작했습니다`, 3200);
           }
+        });
+
+        // "emulator-loaded" fires strictly AFTER restore_state(initial_state) has swapped in hdb's full buffer
+        instance.add_listener("emulator-loaded", () => {
+          finalizeAfterLoad();
         });
 
         // Listen for deterministic COM1 game exit signal from AUTORUN.BAT (`START /W ...`)

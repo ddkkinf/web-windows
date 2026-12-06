@@ -1018,7 +1018,7 @@ export async function checkDriveGameSnapshotFreshness(
     const lastSaveAt = Number(meta.lastSaveSyncAt) || 0;
     const lastSnapAt = Math.max(Number(meta.lastSnapshotAt) || 0, Number.isFinite(snapMs) ? snapMs : 0);
 
-    if (lastSaveAt > 0 && lastSaveAt > lastSnapAt + 1000) {
+    if (lastSaveAt > 0 && lastSaveAt > lastSnapAt) {
       return {
         isStale: true,
         newerFiles: Array.isArray(meta.files) ? meta.files : [],
