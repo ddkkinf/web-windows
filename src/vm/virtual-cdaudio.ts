@@ -65,6 +65,7 @@ interface LayoutTrack {
   endLba: number;
   url?: string;
   fileName?: string;
+  sourceInfo?: CdAudioTrackInfo;
 }
 
 function writeBothEndian32(view: DataView, offset: number, val: number) {
@@ -264,6 +265,7 @@ function buildTrackLayout(tracks: CdAudioTrackInfo[]): {
       endLba: cursorLba + lengthSectors,
       url: t.url,
       fileName: t.fileName,
+      sourceInfo: t,
     });
     cursorLba += lengthSectors;
   }
@@ -320,6 +322,7 @@ export function createVirtualCdAudio(
   options?: {
     initialMuted?: boolean;
     onTrackChange?: (track: { track: number; fileName: string } | null) => void;
+    resolveTrackUrl?: (track: CdAudioTrackInfo) => Promise<string>;
   },
 ): VirtualCdAudioController {
   const { layout, leadOutLba, firstTrack, lastTrack } = buildTrackLayout(tracks);
@@ -396,35 +399,59 @@ export function createVirtualCdAudio(
     }
   }
 
+  let loadGen = 0;
+
   function loadAndPlayTrack(track: LayoutTrack, offsetSec: number) {
     if (destroyed || !track.url) return;
     currentTrack = track;
     notifyTrack(track);
 
-    const targetUrl = new URL(track.url, window.location.href).href;
+    const myGen = ++loadGen;
     const clampedOffset = Math.max(0, offsetSec);
 
-    const startPlayback = () => {
-      if (destroyed || currentTrack !== track || audioStatus !== AUDIO_STATUS_PLAYING) return;
-      try {
-        if (Math.abs(audio.currentTime - clampedOffset) > 0.25) {
-          audio.currentTime = clampedOffset;
-        }
-      } catch {
-        // Ignore seek error before metadata
+    const applyResolvedUrl = (rawUrl: string) => {
+      if (destroyed || myGen !== loadGen || currentTrack !== track || audioStatus !== AUDIO_STATUS_PLAYING) {
+        return;
       }
-      attemptAudioPlay();
+      const targetUrl = rawUrl.startsWith("blob:")
+        ? rawUrl
+        : new URL(rawUrl, window.location.href).href;
+
+      const startPlayback = () => {
+        if (destroyed || myGen !== loadGen || currentTrack !== track || audioStatus !== AUDIO_STATUS_PLAYING) {
+          return;
+        }
+        try {
+          if (Math.abs(audio.currentTime - clampedOffset) > 0.25) {
+            audio.currentTime = clampedOffset;
+          }
+        } catch {
+          // Ignore seek error before metadata
+        }
+        attemptAudioPlay();
+      };
+
+      if (audio.src !== targetUrl) {
+        audio.src = targetUrl;
+        audio.load();
+        if (clampedOffset > 0.1) {
+          audio.addEventListener("loadedmetadata", startPlayback, { once: true });
+        }
+        attemptAudioPlay();
+      } else {
+        startPlayback();
+      }
     };
 
-    if (audio.src !== targetUrl) {
-      audio.src = targetUrl;
-      audio.load();
-      if (clampedOffset > 0.1) {
-        audio.addEventListener("loadedmetadata", startPlayback, { once: true });
-      }
-      attemptAudioPlay();
+    if (options?.resolveTrackUrl && track.sourceInfo && track.url.startsWith("gdrive://")) {
+      options
+        .resolveTrackUrl(track.sourceInfo)
+        .then(applyResolvedUrl)
+        .catch((err) => {
+          console.warn("[VirtualCdAudio] Failed to resolve Drive track URL:", err);
+        });
     } else {
-      startPlayback();
+      applyResolvedUrl(track.url);
     }
   }
 

@@ -94,6 +94,20 @@ import {
   buildMinimalIso9660,
   createVirtualCdAudio,
 } from "../vm/virtual-cdaudio";
+import { downloadDriveFileBytes } from "../sources/google-drive/api";
+import { ensureValidAccessToken } from "../sources/google-drive/auth";
+import {
+  DRIVE_ASYNC_DISK_CHUNK_SIZE,
+  attachDriveAsyncDiskHooks,
+  loadDriveGameSnapshot,
+  loadDriveOsSnapshot,
+  readDriveGameFolderFiles,
+  resetDriveGameFiles,
+  resolveDriveCdAudioTrackUrl,
+  saveDriveGameSnapshot,
+  saveDriveOsSnapshot,
+  writeDriveGameFile,
+} from "../sources/google-drive-windows";
 
 export interface PlayerProps {
   session: LaunchSession;
@@ -111,6 +125,7 @@ export function Player({ session, onExit }: PlayerProps) {
   const hdbBufferRef = useRef<ArrayBuffer | null>(null);
   const virtualCdAudioRef = useRef<VirtualCdAudioController | null>(null);
   const virtualCdIsoRef = useRef<ArrayBuffer | null>(null);
+  const driveDiskCleanupRef = useRef<(() => void) | null>(null);
   const initialFilesRef = useRef<Map<string, Uint8Array>>(new Map());
   const toastTimerRef = useRef<number | null>(null);
   const diskLedTimerRef = useRef<number | null>(null);
@@ -148,6 +163,8 @@ export function Player({ session, onExit }: PlayerProps) {
   });
 
   const displayTitle = game ? game.title : osImage?.name || "Windows 데스크톱";
+  const isGoogleDriveSession =
+    game?.sourceType === "google-drive" || osImage?.sourceType === "google-drive";
 
   const showToast = useCallback((text: string, durationMs = 2600) => {
     setToast({ active: true, text });
@@ -298,6 +315,13 @@ export function Player({ session, onExit }: PlayerProps) {
           throw new Error("가상 머신 화면 컨테이너를 초기화할 수 없습니다.");
         }
 
+        const driveDiskVersions = new Map<string, string>();
+        if (game?.sourceType === "google-drive" || osImage?.sourceType === "google-drive") {
+          setStatusMessage("☁️ Google Drive 인증 토큰 확인 중...");
+          await ensureValidAccessToken(15 * 60_000);
+          if (cancelled) return;
+        }
+
         const options: V86Options = {
           wasm_path: "./static/v86/v86.wasm",
           memory_size: ramMb * 1024 * 1024,
@@ -320,6 +344,21 @@ export function Player({ session, onExit }: PlayerProps) {
             const diskFile = await getBrowserGameStandaloneDiskFile(game.id);
             if (!diskFile) throw new Error("단독 VM 디스크 파일을 찾을 수 없습니다.");
             options.hda = { buffer: diskFile as unknown as ArrayBuffer, async: true } as any;
+          } else if (
+            game.sourceType === "google-drive" &&
+            game.standaloneDiskDriveFileId &&
+            game.standaloneDiskSize
+          ) {
+            driveDiskVersions.set(
+              game.standaloneDiskDriveFileId,
+              game.standaloneDiskDriveMd5 || game.standaloneDiskDriveModifiedTime || "v1",
+            );
+            options.hda = {
+              url: `gdrive-disk://${game.standaloneDiskDriveFileId}`,
+              async: true,
+              size: game.standaloneDiskSize,
+              fixed_chunk_size: DRIVE_ASYNC_DISK_CHUNK_SIZE,
+            } as any;
           } else if (game.standaloneDiskUrl && game.standaloneDiskSize) {
             options.hda = {
               url: game.standaloneDiskUrl,
@@ -332,7 +371,7 @@ export function Player({ session, onExit }: PlayerProps) {
         } else {
           if (!osImage) {
             throw new Error(
-              "구동할 Windows OS 이미지가 선택되지 않았습니다. ~/games/windows/_os 폴더에 win98.img 또는 win95.img를 추가해 주세요.",
+              "구동할 Windows OS 이미지가 선택되지 않았습니다. _os 폴더에 win98.img 또는 win95.img를 추가해 주세요.",
             );
           }
 
@@ -350,6 +389,22 @@ export function Player({ session, onExit }: PlayerProps) {
               buffer: osFile,
               async: osImage.kind !== "fda" && osFile.size > 16 * 1024 * 1024,
             };
+          } else if (osImage.sourceType === "google-drive" && osImage.driveFileId) {
+            if (osImage.kind === "fda") {
+              const fdaBytes = await downloadDriveFileBytes(osImage.driveFileId);
+              osV86Image = { buffer: fdaBytes.buffer };
+            } else {
+              driveDiskVersions.set(
+                osImage.driveFileId,
+                osImage.driveMd5 || osImage.driveModifiedTime || "v1",
+              );
+              osV86Image = {
+                url: `gdrive-disk://${osImage.driveFileId}`,
+                async: true,
+                size: osImage.size,
+                fixed_chunk_size: DRIVE_ASYNC_DISK_CHUNK_SIZE,
+              };
+            }
           } else if (osImage.url) {
             osV86Image =
               osImage.kind === "fda"
@@ -388,6 +443,16 @@ export function Player({ session, onExit }: PlayerProps) {
                 stateBuf = await loadLocalGameSnapshot(game.id);
               } else if (game.sourceType === "browser-dir") {
                 stateBuf = await loadBrowserGameSnapshot(game.id);
+              } else if (game.sourceType === "google-drive") {
+                stateBuf = await loadDriveGameSnapshot(game, (loaded, total) => {
+                  if (total > 0) {
+                    const pct = Math.min(100, Math.round((loaded / total) * 100));
+                    setProgressPct(35 + Math.round((loaded / total) * 35));
+                    setStatusMessage(
+                      `☁️ Google Drive 스냅샷 다운로드 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
+                    );
+                  }
+                });
               } else {
                 stateBuf = await loadIdbSnapshot(`game:${game.id}`);
               }
@@ -396,6 +461,16 @@ export function Player({ session, onExit }: PlayerProps) {
                 stateBuf = await loadLocalOsSnapshot(osImage.fileName);
               } else if (osImage.sourceType === "browser-dir") {
                 stateBuf = await loadBrowserOsSnapshot(osImage.fileName);
+              } else if (osImage.sourceType === "google-drive") {
+                stateBuf = await loadDriveOsSnapshot(osImage, (loaded, total) => {
+                  if (total > 0) {
+                    const pct = Math.min(100, Math.round((loaded / total) * 100));
+                    setProgressPct(35 + Math.round((loaded / total) * 35));
+                    setStatusMessage(
+                      `☁️ Google Drive OS 스냅샷 다운로드 중... (${formatBytes(loaded)} / ${formatBytes(total)}, ${pct}%)`,
+                    );
+                  }
+                });
               } else {
                 stateBuf = await loadIdbSnapshot(`os:${osImage.fileName}`);
               }
@@ -436,6 +511,15 @@ export function Player({ session, onExit }: PlayerProps) {
             entries = await readBrowserGameFolderFiles(game.id, (loaded, total) => {
               if (total > 0) {
                 setProgressPct(25 + Math.round((loaded / total) * 35));
+              }
+            });
+          } else if (game.sourceType === "google-drive") {
+            entries = await readDriveGameFolderFiles(game, (done, total, currentFile) => {
+              if (total > 0) {
+                setProgressPct(25 + Math.round((done / total) * 35));
+                setStatusMessage(
+                  `☁️ Google Drive 게임 파일 동기화 중... (${done}/${total}${currentFile ? ` · ${currentFile}` : ""})`,
+                );
               }
             });
           } else if (game.bundleUrl) {
@@ -503,6 +587,22 @@ export function Player({ session, onExit }: PlayerProps) {
               options.cdrom = { buffer: cdFile as unknown as ArrayBuffer, async: true } as any;
               setMountedCdromName(game.cdromFile);
             }
+          } else if (
+            game.sourceType === "google-drive" &&
+            game.cdromDriveFileId &&
+            game.cdromSize
+          ) {
+            driveDiskVersions.set(
+              game.cdromDriveFileId,
+              game.cdromDriveMd5 || game.cdromDriveModifiedTime || "v1",
+            );
+            options.cdrom = {
+              url: `gdrive-disk://${game.cdromDriveFileId}`,
+              async: true,
+              size: game.cdromSize,
+              fixed_chunk_size: DRIVE_ASYNC_DISK_CHUNK_SIZE,
+            } as any;
+            setMountedCdromName(game.cdromFile || "GAME.ISO");
           } else if (game.cdromUrl && game.cdromSize) {
             options.cdrom = {
               url: game.cdromUrl,
@@ -524,6 +624,10 @@ export function Player({ session, onExit }: PlayerProps) {
             onTrackChange: (track) => {
               if (!cancelled) setPlayingBgmTrack(track);
             },
+            resolveTrackUrl:
+              game.sourceType === "google-drive"
+                ? (track) => resolveDriveCdAudioTrackUrl(game.id, track)
+                : undefined,
           });
           virtualCdAudioRef.current = cdAudioCtrl;
           (window as any).__webWindowsCdAudio = cdAudioCtrl;
@@ -580,6 +684,11 @@ export function Player({ session, onExit }: PlayerProps) {
 
         instance.add_listener("emulator-ready", () => {
           if (cancelled) return;
+          // Attach Google Drive async HTTP Range disk streaming hook BEFORE guest reads disk sectors
+          if (driveDiskVersions.size > 0) {
+            driveDiskCleanupRef.current = attachDriveAsyncDiskHooks(instance, driveDiskVersions);
+          }
+
           setProgressPct(100);
           setBootPhase("running");
           fitScreen();
@@ -655,6 +764,10 @@ export function Player({ session, onExit }: PlayerProps) {
         virtualCdAudioRef.current.destroy();
         virtualCdAudioRef.current = null;
       }
+      if (driveDiskCleanupRef.current) {
+        driveDiskCleanupRef.current();
+        driveDiskCleanupRef.current = null;
+      }
       virtualCdIsoRef.current = null;
       delete (window as any).__webWindowsCdAudio;
       if (instance) {
@@ -702,8 +815,9 @@ export function Player({ session, onExit }: PlayerProps) {
         const canWriteLocalServer = game.sourceType === "local-dir";
         const canWriteBrowserDir =
           game.sourceType === "browser-dir" && Boolean(getBrowserGameDirHandle(game.id));
+        const canWriteGoogleDrive = game.sourceType === "google-drive";
 
-        if (!canWriteLocalServer && !canWriteBrowserDir) {
+        if (!canWriteLocalServer && !canWriteBrowserDir && !canWriteGoogleDrive) {
           // Fallback: download modified files individually
           for (const item of changed) {
             const copy = new Uint8Array(item.data.byteLength);
@@ -717,6 +831,8 @@ export function Player({ session, onExit }: PlayerProps) {
         for (const item of changed) {
           if (canWriteLocalServer) {
             await uploadLocalWindowsFile(game.id, item.relPath, item.data);
+          } else if (canWriteGoogleDrive) {
+            await writeDriveGameFile(game, item.relPath, item.data);
           } else {
             await writeBrowserGameFile(game.id, item.relPath, item.data);
           }
@@ -729,7 +845,8 @@ export function Player({ session, onExit }: PlayerProps) {
           .map((c) => c.relPath)
           .join(", ");
         const suffix = changed.length > 3 ? ` 외 ${changed.length - 3}건` : "";
-        showToast(`💾 로컬 폴더 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
+        const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
+        showToast(`${targetLabel} 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
         return changed.length;
       } catch (err) {
         showToast(
@@ -751,6 +868,8 @@ export function Player({ session, onExit }: PlayerProps) {
     try {
       if (game.sourceType === "local-dir") {
         await resetLocalWindowsFiles(game.id);
+      } else if (game.sourceType === "google-drive") {
+        await resetDriveGameFiles(game);
       } else if (game.sourceType === "browser-dir") {
         await resetBrowserGameFiles(game.id);
       }
@@ -774,6 +893,12 @@ export function Player({ session, onExit }: PlayerProps) {
         if (game.sourceType === "local-dir") {
           const res = await saveLocalGameSnapshot(game.id, stateBuf);
           showToast(`⚡ 게임 스냅샷 저장 완료 (${formatBytes(res.bytes)})`);
+        } else if (game.sourceType === "google-drive") {
+          await saveDriveGameSnapshot(game, stateBuf, (loaded, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+            showToast(`☁️ Google Drive 스냅샷 업로드 중... (${pct}%)`, 15000);
+          });
+          showToast(`☁️ Google Drive 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
         } else if (game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
           await saveBrowserGameSnapshot(game.id, stateBuf);
           showToast(`⚡ 게임 스냅샷 로컬 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
@@ -785,6 +910,12 @@ export function Player({ session, onExit }: PlayerProps) {
         if (osImage.sourceType === "local-server") {
           const res = await saveLocalOsSnapshot(osImage.fileName, stateBuf);
           showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(res.bytes)}) — 다음부터 1초 부팅!`);
+        } else if (osImage.sourceType === "google-drive") {
+          await saveDriveOsSnapshot(osImage, stateBuf, (loaded, total) => {
+            const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+            showToast(`☁️ Google Drive OS 스냅샷 업로드 중... (${pct}%)`, 15000);
+          });
+          showToast(`☁️ Google Drive OS 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
         } else if (osImage.sourceType === "browser-dir") {
           await saveBrowserOsSnapshot(osImage.fileName, stateBuf);
           showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
@@ -811,6 +942,8 @@ export function Player({ session, onExit }: PlayerProps) {
       if (game) {
         if (game.sourceType === "local-dir") {
           stateBuf = await loadLocalGameSnapshot(game.id);
+        } else if (game.sourceType === "google-drive") {
+          stateBuf = await loadDriveGameSnapshot(game);
         } else if (game.sourceType === "browser-dir") {
           stateBuf = await loadBrowserGameSnapshot(game.id);
         } else {
@@ -819,6 +952,8 @@ export function Player({ session, onExit }: PlayerProps) {
       } else if (osImage) {
         if (osImage.sourceType === "local-server") {
           stateBuf = await loadLocalOsSnapshot(osImage.fileName);
+        } else if (osImage.sourceType === "google-drive") {
+          stateBuf = await loadDriveOsSnapshot(osImage);
         } else if (osImage.sourceType === "browser-dir") {
           stateBuf = await loadBrowserOsSnapshot(osImage.fileName);
         } else {
@@ -875,6 +1010,9 @@ export function Player({ session, onExit }: PlayerProps) {
       if (game && game.sourceType === "local-dir") {
         await uploadLocalWindowsFile(game.id, "cover.png", bytes);
         showToast("🖼️ 현재 화면을 cover.png로 저장했습니다.");
+      } else if (game && game.sourceType === "google-drive") {
+        await writeDriveGameFile(game, "cover.png", bytes);
+        showToast("🖼️ 현재 화면을 Google Drive의 cover.png로 저장했습니다.");
       } else if (game && game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
         await writeBrowserGameFile(game.id, "cover.png", bytes);
         showToast("🖼️ 현재 화면을 로컬 폴더의 cover.png로 저장했습니다.");
@@ -1132,7 +1270,18 @@ export function Player({ session, onExit }: PlayerProps) {
         {/* Expandable Action Drawer */}
         <div class={`game__header__fns ${menuOpen ? "game__header__fns--toggled" : ""}`}>
           <div class="px-4 py-2 border-b border-gray-700/80">
-            <div class="text-xs font-bold text-sky-300 truncate max-w-[220px]">{displayTitle}</div>
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-xs font-bold text-sky-300 truncate max-w-[170px]">{displayTitle}</div>
+              <span
+                class={`px-1.5 py-0.5 rounded text-[9px] font-mono shrink-0 ${
+                  isGoogleDriveSession
+                    ? "bg-sky-500/20 text-sky-300 border border-sky-500/40"
+                    : "bg-gray-800 text-gray-300 border border-gray-700"
+                }`}
+              >
+                {isGoogleDriveSession ? "☁️ Drive" : "💻 로컬"}
+              </span>
+            </div>
             <div class="text-[10px] font-mono text-gray-400">
               {ramMb}MB RAM · {vmResolution.w}×{vmResolution.h}
               {mountedCdromName ? ` · 💿 ${mountedCdromName}` : ""}

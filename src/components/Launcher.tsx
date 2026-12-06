@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import fileDialog from "file-dialog";
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   LaunchSession,
   OsImageConfig,
@@ -14,22 +14,122 @@ import {
   loadPersistedRootDirHandle,
   scanWindowsDirectoryHandle,
 } from "../fs/browser-local-dir";
+import {
+  GoogleUserProfile,
+  getBuiltInGoogleClientId,
+  getConfiguredGoogleClientId,
+  getGoogleAuthSession,
+  getGoogleUserProfile,
+  getLastSignedInGoogleUser,
+  getSavedGoogleLoginHint,
+  hasCustomGoogleClientId,
+  loadGoogleIdentityServices,
+  setCustomGoogleClientId,
+  trySilentGoogleReconnect,
+} from "../sources/google-drive/auth";
+import { clearAllDriveCache } from "../sources/google-drive/cache";
+import {
+  DriveUploadProgress,
+  GOOGLE_DRIVE_ROOT_FOLDER_NAME,
+  connectGoogleDriveAccount,
+  disconnectGoogleDriveAccount,
+  getCachedGoogleDriveWindowsSession,
+  loadPersistedGoogleDriveWindowsCatalog,
+  scanGoogleDriveWindows,
+  uploadWindowsDirHandleToGoogleDrive,
+  uploadWindowsFileListToGoogleDrive,
+} from "../sources/google-drive-windows";
+
+type StorageMode = "local" | "google-drive";
+const STORAGE_MODE_KEY = "web-windows-storage-mode";
+const DRIVE_RESCAN_TTL_MS = 5 * 60_000;
+let lastActiveStorageMode: StorageMode | null = null;
+
+function resolveInitialStorageMode(): StorageMode {
+  if (lastActiveStorageMode) return lastActiveStorageMode;
+  if (typeof window !== "undefined") {
+    try {
+      const saved = window.localStorage.getItem(STORAGE_MODE_KEY);
+      if (saved === "local" || saved === "google-drive") {
+        lastActiveStorageMode = saved;
+        return saved;
+      }
+    } catch {
+      // Ignore
+    }
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      lastActiveStorageMode = "local";
+      return "local";
+    }
+  }
+  lastActiveStorageMode = "google-drive";
+  return "google-drive";
+}
+
+function persistStorageMode(mode: StorageMode): void {
+  lastActiveStorageMode = mode;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(STORAGE_MODE_KEY, mode);
+    } catch {
+      // Ignore
+    }
+  }
+}
 
 export interface LauncherProps {
   onLaunch: (session: LaunchSession) => void;
 }
 
 export function Launcher({ onLaunch }: LauncherProps) {
-  const [osImages, setOsImages] = useState<OsImageConfig[]>([]);
+  const initialDriveSession = getCachedGoogleDriveWindowsSession();
+  const initialMode: StorageMode = resolveInitialStorageMode();
+
+  const [storageMode, setStorageMode] = useState<StorageMode>(initialMode);
+  const [osImages, setOsImages] = useState<OsImageConfig[]>(
+    initialMode === "google-drive" ? (initialDriveSession?.osImages ?? []) : [],
+  );
   const [customOsImages, setCustomOsImages] = useState<OsImageConfig[]>([]);
-  const [games, setGames] = useState<WindowsGameConfig[]>([]);
-  const [displayDir, setDisplayDir] = useState<string>("~/games/windows");
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [games, setGames] = useState<WindowsGameConfig[]>(
+    initialMode === "google-drive" ? (initialDriveSession?.games ?? []) : [],
+  );
+  const [displayDir, setDisplayDir] = useState<string>(
+    initialMode === "google-drive"
+      ? (initialDriveSession?.displayDir ?? `Google Drive/${GOOGLE_DRIVE_ROOT_FOLDER_NAME}`)
+      : "~/games/windows",
+  );
+  const [isLoading, setIsLoading] = useState<boolean>(initialMode === "local");
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [isUsingBrowserDir, setIsUsingBrowserDir] = useState<boolean>(false);
   const [isStaticHost, setIsStaticHost] = useState<boolean>(false);
   const [activeRootHandle, setActiveRootHandle] = useState<any | null>(null);
   const [savedHandlePrompt, setSavedHandlePrompt] = useState<any | null>(null);
+
+  // Google Drive state
+  const [googleUser, setGoogleUser] = useState<GoogleUserProfile | null>(
+    () => getGoogleUserProfile() ?? initialDriveSession?.user ?? null,
+  );
+  const [isDriveConnected, setIsDriveConnected] = useState<boolean>(() =>
+    Boolean(getGoogleAuthSession() || initialDriveSession || getLastSignedInGoogleUser()),
+  );
+  const [pendingDriveReconnect, setPendingDriveReconnect] = useState<boolean>(() =>
+    Boolean(!getGoogleAuthSession() && getLastSignedInGoogleUser()),
+  );
+  const [driveUploadProgress, setDriveUploadProgress] = useState<DriveUploadProgress | null>(null);
+  const [showDriveConfigModal, setShowDriveConfigModal] = useState<boolean>(false);
+  const [clientIdInput, setClientIdInput] = useState<string>(() => getConfiguredGoogleClientId());
+  const [copiedOrigin, setCopiedOrigin] = useState<boolean>(false);
+  const driveUploadInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // VM Hardware settings
   const [selectedOsId, setSelectedOsId] = useState<string>("");
@@ -69,12 +169,38 @@ export function Launcher({ onLaunch }: LauncherProps) {
     }
   }, [activeOs, selectedOsId]);
 
-  const loadCatalog = useCallback(async () => {
+  const loadGoogleDriveCatalog = useCallback(async () => {
+    setIsLoading(true);
+    setLoadError(null);
+    setStatusMessage(null);
+    try {
+      const scanned = await scanGoogleDriveWindows();
+      if (!mountedRef.current) return;
+      setOsImages(scanned.osImages);
+      setGames(scanned.games);
+      setDisplayDir(scanned.displayDir);
+      setGoogleUser(scanned.user);
+      setIsDriveConnected(true);
+      setPendingDriveReconnect(false);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : "Google Drive 폴더를 스캔하는 중 오류가 발생했습니다.",
+      );
+    } finally {
+      if (mountedRef.current) setIsLoading(false);
+    }
+  }, []);
+
+  const loadLocalCatalog = useCallback(async () => {
     setIsLoading(true);
     setLoadError(null);
     try {
       if (activeRootHandle) {
         const scanned = await scanWindowsDirectoryHandle(activeRootHandle);
+        if (!mountedRef.current) return;
         setOsImages(scanned.osImages);
         setGames(scanned.games);
         setDisplayDir(`로컬 폴더: ${scanned.displayDir}`);
@@ -83,47 +209,358 @@ export function Launcher({ onLaunch }: LauncherProps) {
       }
 
       const data = await fetchLocalWindowsCatalog();
+      if (!mountedRef.current) return;
       setOsImages(data.osImages);
       setGames(data.games);
       setDisplayDir(data.displayDir || "~/games/windows");
       setIsStaticHost(Boolean(data.isStaticHost));
       setIsUsingBrowserDir(false);
     } catch (err) {
+      if (!mountedRef.current) return;
       setLoadError(
         err instanceof Error
           ? err.message
           : "로컬 Windows 게임 디렉터리를 읽는 중 오류가 발생했습니다.",
       );
     } finally {
-      setIsLoading(false);
+      if (mountedRef.current) setIsLoading(false);
     }
   }, [activeRootHandle]);
 
-  useEffect(() => {
-    loadCatalog();
-  }, [loadCatalog]);
+  const loadCatalog = useCallback(async () => {
+    if (storageMode === "google-drive") {
+      if (isDriveConnected || getGoogleAuthSession()) {
+        await loadGoogleDriveCatalog();
+      }
+      return;
+    }
+    await loadLocalCatalog();
+  }, [isDriveConnected, loadGoogleDriveCatalog, loadLocalCatalog, storageMode]);
 
-  // Restore persisted FileSystemDirectoryHandle if previously linked
+  // Initial hydration on mount
   useEffect(() => {
-    let mounted = true;
+    let active = true;
     (async () => {
-      if (!hasFileSystemAccessApi()) return;
-      const persisted = await loadPersistedRootDirHandle();
-      if (!persisted || !mounted) return;
-      try {
-        const perm = await persisted.queryPermission?.({ mode: "readwrite" });
-        if (perm === "granted") {
-          setActiveRootHandle(persisted);
-        } else {
-          setSavedHandlePrompt(persisted);
+      if (storageMode === "google-drive") {
+        // Preload Google Identity Services script so silent refresh works inside click gesture
+        loadGoogleIdentityServices().catch(() => {});
+
+        const persisted = await loadPersistedGoogleDriveWindowsCatalog();
+        if (!active) return;
+        if (persisted) {
+          setOsImages(persisted.osImages);
+          setGames(persisted.games);
+          setDisplayDir(persisted.displayDir);
+          setGoogleUser(persisted.user ?? getGoogleUserProfile());
+          setIsDriveConnected(true);
         }
-      } catch {
-        // ignore
+
+        const authSession = getGoogleAuthSession();
+        if (authSession) {
+          setGoogleUser(authSession.user ?? getGoogleUserProfile());
+          setIsDriveConnected(true);
+          setPendingDriveReconnect(false);
+          const isFresh =
+            persisted?.scannedAt && Date.now() - persisted.scannedAt < DRIVE_RESCAN_TTL_MS;
+          if (!isFresh) {
+            await loadGoogleDriveCatalog();
+          }
+        } else if (getLastSignedInGoogleUser()) {
+          setPendingDriveReconnect(true);
+        } else {
+          setIsDriveConnected(false);
+        }
+        return;
+      }
+
+      // Local mode
+      if (hasFileSystemAccessApi()) {
+        const persistedHandle = await loadPersistedRootDirHandle();
+        if (persistedHandle && active) {
+          try {
+            const perm = await persistedHandle.queryPermission?.({ mode: "readwrite" });
+            if (perm === "granted") {
+              setActiveRootHandle(persistedHandle);
+              return;
+            }
+            setSavedHandlePrompt(persistedHandle);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (active) {
+        await loadLocalCatalog();
       }
     })();
     return () => {
-      mounted = false;
+      active = false;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Re-scan local folder whenever activeRootHandle changes in local mode
+  useEffect(() => {
+    if (storageMode === "local" && activeRootHandle) {
+      loadLocalCatalog();
+    }
+  }, [activeRootHandle, loadLocalCatalog, storageMode]);
+
+  // Silent Google token refresh on first user gesture when 1h token expired
+  useEffect(() => {
+    if (storageMode !== "google-drive" || !pendingDriveReconnect) return;
+    let active = true;
+
+    const cleanup = () => {
+      window.removeEventListener("click", onClick, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+
+    const triggerSilentRefresh = () => {
+      if (!active) return;
+      active = false;
+      cleanup();
+      setPendingDriveReconnect(false);
+
+      trySilentGoogleReconnect()
+        .then(async (session) => {
+          if (!mountedRef.current) return;
+          if (session) {
+            setGoogleUser(session.user ?? getGoogleUserProfile());
+            setIsDriveConnected(true);
+            await loadGoogleDriveCatalog();
+          } else {
+            setIsDriveConnected(false);
+          }
+        })
+        .catch(() => {
+          if (mountedRef.current) setIsDriveConnected(false);
+        });
+    };
+
+    const onClick = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.("[data-skip-auto-reconnect]")) return;
+      triggerSilentRefresh();
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (["Shift", "Control", "Alt", "Meta", "Tab", "Escape"].includes(e.key)) return;
+      triggerSilentRefresh();
+    };
+
+    window.addEventListener("click", onClick, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, [loadGoogleDriveCatalog, pendingDriveReconnect, storageMode]);
+
+  // Monitor token expiry while tab remains open
+  useEffect(() => {
+    if (storageMode !== "google-drive" || !isDriveConnected) return;
+    const checkExpiry = () => {
+      const session = getGoogleAuthSession();
+      if (!session || session.expiresAt - Date.now() < 3 * 60_000) {
+        if (getLastSignedInGoogleUser()) {
+          setPendingDriveReconnect(true);
+        }
+      }
+    };
+    const intervalId = window.setInterval(checkExpiry, 60_000);
+    const onVisChange = () => {
+      if (document.visibilityState === "visible") checkExpiry();
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisChange);
+    };
+  }, [isDriveConnected, storageMode]);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setLoadError(null);
+    setStatusMessage(null);
+    if (!getConfiguredGoogleClientId()) {
+      setClientIdInput(getConfiguredGoogleClientId());
+      setShowDriveConfigModal(true);
+      return;
+    }
+    setIsLoading(true);
+    try {
+      const session = await connectGoogleDriveAccount({
+        prompt: getSavedGoogleLoginHint() ? "" : "select_account",
+      });
+      if (!mountedRef.current) return;
+      setGoogleUser(session.user);
+      setIsDriveConnected(true);
+      setPendingDriveReconnect(false);
+      persistStorageMode("google-drive");
+      setStorageMode("google-drive");
+      const scanned = await scanGoogleDriveWindows();
+      if (!mountedRef.current) return;
+      setOsImages(scanned.osImages);
+      setGames(scanned.games);
+      setDisplayDir(scanned.displayDir);
+      setGoogleUser(scanned.user ?? session.user);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setLoadError(
+        err instanceof Error ? err.message : "Google 로그인 중 오류가 발생했습니다.",
+      );
+    } finally {
+      if (mountedRef.current) setIsLoading(false);
+    }
+  }, []);
+
+  const handleGoogleSignOut = useCallback(async () => {
+    setLoadError(null);
+    setStatusMessage(null);
+    await disconnectGoogleDriveAccount();
+    if (!mountedRef.current) return;
+    setGoogleUser(null);
+    setIsDriveConnected(false);
+    setPendingDriveReconnect(false);
+    if (storageMode === "google-drive") {
+      setOsImages([]);
+      setGames([]);
+      setDisplayDir(`Google Drive/${GOOGLE_DRIVE_ROOT_FOLDER_NAME}`);
+    }
+  }, [storageMode]);
+
+  const handleSwitchStorageMode = useCallback(
+    async (nextMode: StorageMode) => {
+      if (nextMode === storageMode) return;
+      persistStorageMode(nextMode);
+      setStorageMode(nextMode);
+      setSelectedOsId("");
+      setLoadError(null);
+      setStatusMessage(null);
+
+      if (nextMode === "google-drive") {
+        loadGoogleIdentityServices().catch(() => {});
+        const cached =
+          getCachedGoogleDriveWindowsSession() ||
+          (await loadPersistedGoogleDriveWindowsCatalog());
+        if (!mountedRef.current) return;
+        if (cached) {
+          setOsImages(cached.osImages);
+          setGames(cached.games);
+          setDisplayDir(cached.displayDir);
+          setGoogleUser(cached.user ?? getGoogleUserProfile());
+          setIsDriveConnected(true);
+          setPendingDriveReconnect(!getGoogleAuthSession());
+          return;
+        }
+        setOsImages([]);
+        setGames([]);
+        setDisplayDir(`Google Drive/${GOOGLE_DRIVE_ROOT_FOLDER_NAME}`);
+        if (getGoogleAuthSession()) {
+          await loadGoogleDriveCatalog();
+        } else if (getLastSignedInGoogleUser()) {
+          setPendingDriveReconnect(true);
+        } else {
+          setIsDriveConnected(false);
+        }
+        return;
+      }
+
+      // Switching to local mode
+      await loadLocalCatalog();
+    },
+    [loadGoogleDriveCatalog, loadLocalCatalog, storageMode],
+  );
+
+  const handleUploadLocalFolderToDrive = useCallback(async () => {
+    setLoadError(null);
+    setStatusMessage(null);
+    if (!getGoogleAuthSession()) {
+      try {
+        await connectGoogleDriveAccount({
+          prompt: getSavedGoogleLoginHint() ? "" : "select_account",
+        });
+      } catch (err) {
+        setLoadError(
+          err instanceof Error ? err.message : "Google Drive 로그인 후 업로드해 주세요.",
+        );
+        return;
+      }
+    }
+
+    if (hasFileSystemAccessApi()) {
+      try {
+        const handle = await (window as any).showDirectoryPicker({
+          id: "windows-drive-upload",
+          mode: "read",
+        });
+        setDriveUploadProgress({
+          uploaded: 0,
+          skipped: 0,
+          total: 0,
+          currentFile: `${handle.name} 폴더 스캔 중...`,
+        });
+        const res = await uploadWindowsDirHandleToGoogleDrive(handle, (progress) => {
+          if (mountedRef.current) setDriveUploadProgress(progress);
+        });
+        if (!mountedRef.current) return;
+        setDriveUploadProgress(null);
+        setStatusMessage(
+          `☁️ Google Drive(${GOOGLE_DRIVE_ROOT_FOLDER_NAME}) 업로드 완료: ${res.uploaded}개 업로드, ${res.skipped}개 변경 없음 (총 ${res.total}개)`,
+        );
+        persistStorageMode("google-drive");
+        setStorageMode("google-drive");
+        await loadGoogleDriveCatalog();
+      } catch (err: any) {
+        if (!mountedRef.current) return;
+        setDriveUploadProgress(null);
+        if (err?.name !== "AbortError") {
+          setLoadError(err instanceof Error ? err.message : "Google Drive 업로드 실패");
+        }
+      }
+    } else {
+      driveUploadInputRef.current?.click();
+    }
+  }, [loadGoogleDriveCatalog]);
+
+  const handleFallbackDriveUploadInput = useCallback(
+    async (e: Event) => {
+      const input = e.target as HTMLInputElement;
+      if (!input.files || input.files.length === 0) return;
+      setLoadError(null);
+      setStatusMessage(null);
+      setDriveUploadProgress({
+        uploaded: 0,
+        skipped: 0,
+        total: input.files.length,
+        currentFile: "파일 목록 준비 중...",
+      });
+      try {
+        const res = await uploadWindowsFileListToGoogleDrive(input.files, (progress) => {
+          if (mountedRef.current) setDriveUploadProgress(progress);
+        });
+        if (!mountedRef.current) return;
+        setDriveUploadProgress(null);
+        setStatusMessage(
+          `☁️ Google Drive(${GOOGLE_DRIVE_ROOT_FOLDER_NAME}) 업로드 완료: ${res.uploaded}개 업로드, ${res.skipped}개 변경 없음 (총 ${res.total}개)`,
+        );
+        persistStorageMode("google-drive");
+        setStorageMode("google-drive");
+        await loadGoogleDriveCatalog();
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setDriveUploadProgress(null);
+        setLoadError(err instanceof Error ? err.message : "Google Drive 업로드 실패");
+      } finally {
+        input.value = "";
+      }
+    },
+    [loadGoogleDriveCatalog],
+  );
+
+  const handleClearDriveCache = useCallback(async () => {
+    await clearAllDriveCache();
+    setStatusMessage("🧹 브라우저에 저장된 Google Drive 로컬 캐시(파일·디스크 청크)를 비웠습니다.");
   }, []);
 
   const handlePickLocalFolder = useCallback(async () => {
@@ -141,6 +578,8 @@ export function Launcher({ onLaunch }: LauncherProps) {
       });
       setIsLoading(true);
       const scanned = await scanWindowsDirectoryHandle(handle);
+      persistStorageMode("local");
+      setStorageMode("local");
       setActiveRootHandle(handle);
       setSavedHandlePrompt(null);
       setOsImages(scanned.osImages);
@@ -388,39 +827,157 @@ export function Launcher({ onLaunch }: LauncherProps) {
               <span class="px-1.5 py-0.5 text-[10px] font-mono uppercase rounded bg-sky-500/20 text-sky-300 border border-sky-500/30">
                 v86 x86 Player
               </span>
-              <button
-                type="button"
-                onClick={handlePickLocalFolder}
-                class="px-2 py-0.5 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-800 text-emerald-300 border border-emerald-500/40 cursor-pointer transition-colors"
-                title="내 컴퓨터의 로컬 Windows 게임 폴더(예: ~/games/windows)를 직접 선택합니다"
-              >
-                📂 {displayDir} ({games.length}) ▾
-              </button>
-              {isUsingBrowserDir && (
+
+              {/* Storage Mode Switcher (Google Drive vs Local Folder) */}
+              <div class="flex items-center gap-0.5 p-0.5 bg-gray-900 border border-gray-800 rounded-lg text-[11px] font-semibold">
                 <button
                   type="button"
-                  onClick={handleResetFolder}
-                  class="px-2 py-0.5 text-[10px] font-mono rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
+                  data-skip-auto-reconnect="true"
+                  onClick={() => handleSwitchStorageMode("google-drive")}
+                  class={`px-2.5 py-0.5 rounded-md transition-colors ${
+                    storageMode === "google-drive"
+                      ? "bg-sky-500 text-gray-950 font-bold"
+                      : "text-gray-400 hover:text-gray-200"
+                  }`}
                 >
-                  {isStaticHost ? "연결 해제" : "기본 경로로 복귀"}
+                  ☁️ Google Drive
                 </button>
+                <button
+                  type="button"
+                  data-skip-auto-reconnect="true"
+                  onClick={() => handleSwitchStorageMode("local")}
+                  class={`px-2.5 py-0.5 rounded-md transition-colors ${
+                    storageMode === "local"
+                      ? "bg-emerald-500 text-gray-950 font-bold"
+                      : "text-gray-400 hover:text-gray-200"
+                  }`}
+                >
+                  💻 로컬 폴더
+                </button>
+              </div>
+
+              {storageMode === "local" ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handlePickLocalFolder}
+                    class="px-2 py-0.5 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-800 text-emerald-300 border border-emerald-500/40 cursor-pointer transition-colors"
+                    title="내 컴퓨터의 로컬 Windows 게임 폴더(예: ~/games/windows)를 직접 선택합니다"
+                  >
+                    📂 {displayDir} ({games.length}) ▾
+                  </button>
+                  {isUsingBrowserDir && (
+                    <button
+                      type="button"
+                      onClick={handleResetFolder}
+                      class="px-2 py-0.5 text-[10px] font-mono rounded bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700"
+                    >
+                      {isStaticHost ? "연결 해제" : "기본 경로로 복귀"}
+                    </button>
+                  )}
+                </>
+              ) : (
+                <span class="px-2 py-0.5 text-[11px] font-mono rounded bg-gray-900 text-sky-300 border border-sky-500/40">
+                  ☁️ {displayDir} ({games.length})
+                </span>
               )}
             </div>
             <p class="text-xs text-gray-400 mt-0.5">
-              로컬 <code class="text-sky-300/90 font-mono">{displayDir}</code> 폴더의 Windows 95/98 게임을 D: 가상 드라이브로 마운트해 브라우저에서 실행하고 세이브를 동기화합니다
+              {storageMode === "google-drive" ? (
+                <>
+                  내 Google Drive의{" "}
+                  <code class="text-sky-300/90 font-mono">{GOOGLE_DRIVE_ROOT_FOLDER_NAME}</code> 폴더에서 Windows 95/98 OS·게임·스냅샷·세이브를 클라우드 동기화로 플레이합니다
+                </>
+              ) : (
+                <>
+                  로컬 <code class="text-sky-300/90 font-mono">{displayDir}</code> 폴더의 Windows 95/98 게임을 D: 가상 드라이브로 마운트해 브라우저에서 실행하고 세이브를 동기화합니다
+                </>
+              )}
             </p>
           </div>
         </div>
 
         <div class="flex items-center gap-2 flex-wrap">
-          <button
-            type="button"
-            class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-xs font-semibold transition-all shadow-sm"
-            onClick={handlePickLocalFolder}
-          >
-            <span>📂</span>
-            <span>로컬 게임 폴더 선택</span>
-          </button>
+          {storageMode === "google-drive" ? (
+            <>
+              {isDriveConnected ? (
+                <>
+                  {googleUser && (
+                    <span
+                      class="px-2.5 py-1.5 rounded-lg bg-gray-900 border border-gray-800 text-[11px] font-mono text-gray-300 flex items-center gap-1.5"
+                      title={googleUser.email}
+                    >
+                      {googleUser.picture && (
+                        <img src={googleUser.picture} alt="" class="w-4 h-4 rounded-full" />
+                      )}
+                      <span class="max-w-[140px] truncate">{googleUser.email}</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    data-skip-auto-reconnect="true"
+                    class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-xs font-semibold transition-all shadow-sm"
+                    onClick={handleUploadLocalFolderToDrive}
+                    disabled={Boolean(driveUploadProgress)}
+                    title="로컬 ~/games/windows 또는 게임 폴더를 Google Drive/Web-Windows로 업로드합니다"
+                  >
+                    <span>☁️</span>
+                    <span>로컬 폴더 → Drive 업로드</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-skip-auto-reconnect="true"
+                    class="launcher-btn-secondary"
+                    onClick={handleClearDriveCache}
+                    title="브라우저에 캐시된 Google Drive 파일 및 디스크 청크를 삭제합니다"
+                  >
+                    <span>🧹 캐시 정리</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-skip-auto-reconnect="true"
+                    class="launcher-btn-secondary"
+                    onClick={handleGoogleSignOut}
+                    title="Google 계정 로그아웃"
+                  >
+                    <span>로그아웃</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  data-skip-auto-reconnect="true"
+                  class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-xs font-semibold transition-all shadow-sm"
+                  onClick={handleGoogleSignIn}
+                >
+                  <span>☁️</span>
+                  <span>Google 로그인</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                data-skip-auto-reconnect="true"
+                class="launcher-btn-secondary"
+                onClick={() => {
+                  setClientIdInput(getConfiguredGoogleClientId());
+                  setShowDriveConfigModal(true);
+                }}
+                title="Google OAuth Client ID 설정"
+              >
+                <span>⚙️ Client ID</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-sky-500/50 bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 text-xs font-semibold transition-all shadow-sm"
+              onClick={handlePickLocalFolder}
+            >
+              <span>📂</span>
+              <span>로컬 게임 폴더 선택</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -449,12 +1006,88 @@ export function Launcher({ onLaunch }: LauncherProps) {
             <span>💿</span>
             <span>.img / .iso 직접 부팅</span>
           </button>
+
+          {/* Fallback hidden directory picker for browsers without showDirectoryPicker */}
+          <input
+            ref={driveUploadInputRef}
+            type="file"
+            class="hidden"
+            multiple
+            {...({ webkitdirectory: "", directory: "" } as any)}
+            onChange={handleFallbackDriveUploadInput}
+          />
         </div>
       </header>
 
       <main class="launcher-main">
+        {/* Silent Google Session Refresh Banner */}
+        {storageMode === "google-drive" && pendingDriveReconnect && (
+          <div class="mb-5 px-4 py-2.5 rounded-xl border border-sky-700/50 bg-sky-950/30 text-xs text-sky-200 flex items-center justify-between gap-3 flex-wrap">
+            <span>
+              🔄 Google 로그인 세션 갱신 대기 중 ({googleUser?.email || "이전 계정"}) — 화면을 클릭하거나 게임을 실행하면 자동으로 재연결됩니다.
+            </span>
+            <button
+              type="button"
+              data-skip-auto-reconnect="true"
+              onClick={handleGoogleSignIn}
+              class="px-2.5 py-1 rounded bg-sky-500 hover:bg-sky-400 text-gray-950 font-bold text-[11px] shrink-0"
+            >
+              지금 재연결
+            </button>
+          </div>
+        )}
+
+        {/* Drive Upload Progress Banner */}
+        {driveUploadProgress && (
+          <div class="mb-6 p-4 rounded-xl border border-sky-700/60 bg-sky-950/30 text-xs text-sky-200 space-y-2">
+            <div class="flex items-center justify-between gap-4">
+              <span class="font-bold">
+                ☁️ 내 Google Drive({GOOGLE_DRIVE_ROOT_FOLDER_NAME})로 업로드 중...
+              </span>
+              <span class="font-mono text-sky-300">
+                {driveUploadProgress.uploaded + driveUploadProgress.skipped} /{" "}
+                {driveUploadProgress.total || "?"}
+              </span>
+            </div>
+            {driveUploadProgress.total > 0 && (
+              <div class="w-full h-1.5 bg-gray-900 rounded-full overflow-hidden">
+                <div
+                  class="h-full bg-sky-400 transition-all"
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      Math.round(
+                        ((driveUploadProgress.uploaded + driveUploadProgress.skipped) /
+                          driveUploadProgress.total) *
+                          100,
+                      ),
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+            <div class="text-[11px] text-sky-400/90 font-mono truncate">
+              {driveUploadProgress.currentFile}
+            </div>
+          </div>
+        )}
+
+        {/* Status Message Banner */}
+        {statusMessage && (
+          <div class="mb-5 p-3.5 rounded-xl border border-emerald-700/50 bg-emerald-950/30 text-xs text-emerald-200 flex items-center justify-between gap-4">
+            <span>{statusMessage}</span>
+            <button
+              type="button"
+              onClick={() => setStatusMessage(null)}
+              class="text-emerald-400 hover:text-emerald-200 font-bold"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* Saved Browser Folder Reconnect Prompt */}
-        {savedHandlePrompt && !isUsingBrowserDir && (
+        {storageMode === "local" && savedHandlePrompt && !isUsingBrowserDir && (
           <div class="mb-5 p-3.5 rounded-xl border border-sky-500/40 bg-sky-950/25 text-xs text-sky-200 flex items-center justify-between gap-3 flex-wrap">
             <div class="flex items-center gap-2">
               <span class="text-base">📂</span>
@@ -523,8 +1156,12 @@ export function Launcher({ onLaunch }: LauncherProps) {
                 </select>
               ) : (
                 <div class="text-xs text-gray-400">
-                  <code class="text-sky-300 font-mono">~/games/windows/_os/</code> 폴더에{" "}
-                  <code class="text-gray-200 font-mono">win98.img</code> 또는{" "}
+                  <code class="text-sky-300 font-mono">
+                    {storageMode === "google-drive"
+                      ? `Google Drive/${GOOGLE_DRIVE_ROOT_FOLDER_NAME}/_os/`
+                      : "~/games/windows/_os/"}
+                  </code>{" "}
+                  폴더에 <code class="text-gray-200 font-mono">win98.img</code> 또는{" "}
                   <code class="text-gray-200 font-mono">win95.img</code>를 넣어주세요.
                 </div>
               )}
@@ -855,41 +1492,105 @@ export function Launcher({ onLaunch }: LauncherProps) {
             {filteredGames.length === 0 && (
               <div class="text-center py-16 px-6 border border-dashed border-gray-800 rounded-xl bg-gray-900/30">
                 <div class="max-w-lg mx-auto space-y-4">
-                  <div class="text-4xl">🪟</div>
-                  <p class="text-gray-200 text-base font-bold">
-                    {games.length === 0
-                      ? "아직 등록된 Windows 게임이 없습니다"
-                      : "검색 조건에 맞는 게임이 없습니다"}
-                  </p>
-                  <p class="text-gray-400 text-xs leading-relaxed">
-                    <code class="text-sky-300 font-mono">~/games/windows/_os/</code> 폴더에 Windows 95/98
-                    디스크 이미지(<code class="text-gray-200 font-mono">win98.img</code>)를 넣고,{" "}
-                    <code class="text-sky-300 font-mono">~/games/windows/게임폴더/</code>에 게임 파일이나{" "}
-                    <code class="text-gray-200 font-mono">.iso</code>를 넣으면 자동으로 카드가 표시됩니다.
-                  </p>
-                  <div class="flex items-center justify-center gap-2.5 flex-wrap pt-2">
-                    <button
-                      type="button"
-                      onClick={handlePickLocalFolder}
-                      class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-gray-950 text-xs font-bold transition-colors"
-                    >
-                      📂 로컬 폴더 선택하기
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowDirectModal(true)}
-                      class="px-4 py-2 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border border-emerald-500/40 text-xs font-semibold transition-colors"
-                    >
-                      💿 .img / .iso 파일 직접 부팅
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setShowGuideModal(true)}
-                      class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium transition-colors"
-                    >
-                      ❓ 폴더 구성 가이드 보기
-                    </button>
-                  </div>
+                  <div class="text-4xl">{storageMode === "google-drive" ? "☁️" : "🪟"}</div>
+                  {storageMode === "google-drive" && !isDriveConnected ? (
+                    <>
+                      <p class="text-gray-200 text-base font-bold">
+                        Google Drive에 연결해 Windows 게임을 클라우드로 플레이하세요
+                      </p>
+                      <p class="text-gray-400 text-xs leading-relaxed">
+                        내 Google Drive의{" "}
+                        <code class="text-sky-300 font-mono">{GOOGLE_DRIVE_ROOT_FOLDER_NAME}</code> 폴더에{" "}
+                        <code class="text-gray-200 font-mono">_os/win98.img</code>와 게임 폴더(스냅샷·CD-Audio 포함)를 올려두면
+                        어느 기기에서나 바로 이어서 플레이할 수 있습니다.
+                      </p>
+                      <div class="flex items-center justify-center gap-2.5 flex-wrap pt-2">
+                        <button
+                          type="button"
+                          data-skip-auto-reconnect="true"
+                          onClick={handleGoogleSignIn}
+                          class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-gray-950 text-xs font-bold transition-colors"
+                        >
+                          ☁️ Google 계정으로 로그인
+                        </button>
+                        <button
+                          type="button"
+                          data-skip-auto-reconnect="true"
+                          onClick={() => handleSwitchStorageMode("local")}
+                          class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium transition-colors"
+                        >
+                          💻 로컬 폴더 모드로 전환
+                        </button>
+                      </div>
+                    </>
+                  ) : storageMode === "google-drive" && games.length === 0 ? (
+                    <>
+                      <p class="text-gray-200 text-base font-bold">
+                        Google Drive/{GOOGLE_DRIVE_ROOT_FOLDER_NAME} 폴더가 비어 있습니다
+                      </p>
+                      <p class="text-gray-400 text-xs leading-relaxed">
+                        아래 버튼으로 로컬{" "}
+                        <code class="text-sky-300 font-mono">~/games/windows</code> 폴더 전체(또는 개별 게임·<code class="text-gray-200 font-mono">_os</code> 폴더)를
+                        선택하면 <code class="text-gray-200 font-mono">.state</code> 스냅샷과{" "}
+                        <code class="text-gray-200 font-mono">.cdaudio</code> BGM까지 한 번에 업로드됩니다.
+                      </p>
+                      <div class="flex items-center justify-center gap-2.5 flex-wrap pt-2">
+                        <button
+                          type="button"
+                          data-skip-auto-reconnect="true"
+                          onClick={handleUploadLocalFolderToDrive}
+                          disabled={Boolean(driveUploadProgress)}
+                          class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-gray-950 text-xs font-bold transition-colors"
+                        >
+                          ☁️ 로컬 폴더 → Google Drive 업로드
+                        </button>
+                        <button
+                          type="button"
+                          onClick={loadCatalog}
+                          class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium transition-colors"
+                        >
+                          ↻ 다시 스캔
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <p class="text-gray-200 text-base font-bold">
+                        {games.length === 0
+                          ? "아직 등록된 Windows 게임이 없습니다"
+                          : "검색 조건에 맞는 게임이 없습니다"}
+                      </p>
+                      <p class="text-gray-400 text-xs leading-relaxed">
+                        <code class="text-sky-300 font-mono">~/games/windows/_os/</code> 폴더에 Windows 95/98
+                        디스크 이미지(<code class="text-gray-200 font-mono">win98.img</code>)를 넣고,{" "}
+                        <code class="text-sky-300 font-mono">~/games/windows/게임폴더/</code>에 게임 파일이나{" "}
+                        <code class="text-gray-200 font-mono">.iso</code>를 넣으면 자동으로 카드가 표시됩니다.
+                      </p>
+                      <div class="flex items-center justify-center gap-2.5 flex-wrap pt-2">
+                        <button
+                          type="button"
+                          onClick={handlePickLocalFolder}
+                          class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-gray-950 text-xs font-bold transition-colors"
+                        >
+                          📂 로컬 폴더 선택하기
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowDirectModal(true)}
+                          class="px-4 py-2 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-300 border border-emerald-500/40 text-xs font-semibold transition-colors"
+                        >
+                          💿 .img / .iso 파일 직접 부팅
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowGuideModal(true)}
+                          class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 text-xs font-medium transition-colors"
+                        >
+                          ❓ 폴더 구성 가이드 보기
+                        </button>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
             )}
@@ -997,6 +1698,108 @@ export function Launcher({ onLaunch }: LauncherProps) {
                 class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-gray-950 text-xs font-bold disabled:opacity-40"
               >
                 🚀 가상 머신 부팅
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Google OAuth Client ID Config Modal */}
+      {showDriveConfigModal && (
+        <div
+          class="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          onClick={() => setShowDriveConfigModal(false)}
+        >
+          <div
+            class="w-full max-w-lg rounded-2xl border border-gray-800 bg-gray-900 p-6 shadow-2xl space-y-4 text-xs text-gray-300"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="flex items-center justify-between border-b border-gray-800 pb-3">
+              <h3 class="text-base font-bold text-sky-400">⚙️ Google OAuth Client ID 설정</h3>
+              <button
+                type="button"
+                onClick={() => setShowDriveConfigModal(false)}
+                class="text-gray-500 hover:text-gray-200 text-sm"
+              >
+                ✕
+              </button>
+            </div>
+
+            <p class="text-gray-400 leading-relaxed">
+              기본 Client ID가 내장되어 있어 별도 설정 없이 바로 로그인할 수 있습니다.
+              직접 만든 Google Cloud OAuth 웹 클라이언트 ID를 사용하려면 아래에 입력하세요.
+            </p>
+
+            <div class="space-y-1.5">
+              <label class="block text-gray-300 font-semibold">
+                현재 앱 Origin (Google Cloud 승인된 JavaScript 원본에 등록)
+              </label>
+              <div class="flex items-center gap-2">
+                <code class="flex-1 px-3 py-2 rounded-lg bg-gray-950 border border-gray-800 font-mono text-sky-300 truncate">
+                  {typeof window !== "undefined" ? window.location.origin : ""}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (typeof window !== "undefined") {
+                      navigator.clipboard?.writeText(window.location.origin).catch(() => {});
+                      setCopiedOrigin(true);
+                      setTimeout(() => setCopiedOrigin(false), 1800);
+                    }
+                  }}
+                  class="px-3 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-200 font-medium shrink-0"
+                >
+                  {copiedOrigin ? "✓ 복사됨" : "복사"}
+                </button>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <label class="block text-gray-300 font-semibold">Google OAuth 2.0 Client ID</label>
+              <input
+                type="text"
+                value={clientIdInput}
+                onInput={(e) => setClientIdInput((e.target as HTMLInputElement).value)}
+                placeholder="xxxxxxxxxxxx-xxxxxxxxxxxxxxxx.apps.googleusercontent.com"
+                class="w-full px-3 py-2 rounded-lg bg-gray-950 border border-gray-700 text-gray-100 font-mono focus:outline-none focus:border-sky-400"
+              />
+              {hasCustomGoogleClientId() && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomGoogleClientId("");
+                    setClientIdInput(getBuiltInGoogleClientId());
+                  }}
+                  class="text-[11px] text-amber-400 hover:text-amber-300 underline"
+                >
+                  기본 내장 Client ID로 복원
+                </button>
+              )}
+            </div>
+
+            <div class="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowDriveConfigModal(false)}
+                class="px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-gray-300 font-medium"
+              >
+                취소
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const trimmed = clientIdInput.trim();
+                  if (trimmed === getBuiltInGoogleClientId()) {
+                    setCustomGoogleClientId("");
+                  } else {
+                    setCustomGoogleClientId(trimmed);
+                  }
+                  setShowDriveConfigModal(false);
+                  setStatusMessage("Google OAuth Client ID 설정을 저장했습니다.");
+                }}
+                class="px-4 py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-gray-950 font-bold"
+              >
+                저장
               </button>
             </div>
           </div>

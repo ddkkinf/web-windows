@@ -1,7 +1,7 @@
 import { VirtualFileEntry } from "../fs/fat16-image";
 
-export type OsSourceType = "local-server" | "browser-dir" | "custom-file";
-export type GameSourceType = "local-dir" | "browser-dir" | "custom-image";
+export type OsSourceType = "local-server" | "browser-dir" | "google-drive" | "custom-file";
+export type GameSourceType = "local-dir" | "browser-dir" | "google-drive" | "custom-image";
 
 export interface OsImageConfig {
   id: string;
@@ -17,6 +17,12 @@ export interface OsImageConfig {
   snapshotUrl?: string;
   snapshotSize?: number;
   sourceType: OsSourceType;
+  driveFileId?: string;
+  driveMd5?: string;
+  driveModifiedTime?: string;
+  snapshotDriveFileId?: string;
+  snapshotMd5?: string;
+  snapshotModifiedTime?: string;
 }
 
 export interface CdAudioTrackInfo {
@@ -25,6 +31,9 @@ export interface CdAudioTrackInfo {
   fileName: string;
   url: string;
   durationSec: number;
+  driveFileId?: string;
+  driveMd5?: string;
+  driveModifiedTime?: string;
 }
 
 export interface WindowsGameConfig {
@@ -41,11 +50,17 @@ export interface WindowsGameConfig {
   cdromFile?: string;
   cdromUrl?: string;
   cdromSize?: number;
+  cdromDriveFileId?: string;
+  cdromDriveMd5?: string;
+  cdromDriveModifiedTime?: string;
   cdAudioTracks?: CdAudioTrackInfo[];
   cdAudioVolumeLabel?: string;
   standaloneDiskFile?: string;
   standaloneDiskUrl?: string;
   standaloneDiskSize?: number;
+  standaloneDiskDriveFileId?: string;
+  standaloneDiskDriveMd5?: string;
+  standaloneDiskDriveModifiedTime?: string;
   bundleUrl?: string;
   hasFolderFiles: boolean;
   folderFilesSize: number;
@@ -65,6 +80,10 @@ export interface WindowsGameConfig {
   hasSnapshot: boolean;
   snapshotUrl?: string;
   snapshotSize?: number;
+  snapshotDriveFileId?: string;
+  snapshotMd5?: string;
+  snapshotModifiedTime?: string;
+  driveFolderId?: string;
   order?: number;
   /** Optional custom File handles when launched directly without folder */
   customDiskFile?: File;

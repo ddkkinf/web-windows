@@ -7,6 +7,9 @@
 
 ## ✨ 주요 기능
 
+- **☁️ Google Drive 클라우드 연동 (`Google Drive/Web-Windows`)**:
+  - 상단의 **☁️ Google Drive** 모드에서 내 Google 계정으로 로그인하면, `Google Drive/Web-Windows/` 폴더에서 Windows OS 이미지(`win98.img`, 256KB HTTP Range 온디맨드 스트리밍 + IndexedDB 캐시), 게임 폴더, 스냅샷(`.v86state`), 가상 CD-Audio(`.cdaudio/`), 세이브 동기화까지 모두 클라우드로 플레이할 수 있습니다.
+  - **로컬 폴더 → Drive 업로드** 버튼으로 로컬 `~/games/windows` 폴더를 대용량 Resumable Upload(8MB 청크)와 MD5 중복 제거로 간편하게 올릴 수 있습니다.
 - **로컬 개발 서버 자동 마운트 (`~/games/windows`)**: `npm run dev` 실행 시 `${HOME}/games/windows`와 `_os/` 디렉터리를 자동 스캔하고, 대용량 `.img` / `.iso` 이미지를 HTTP `Range` 스트리밍으로 필요한 섹터만 빠르게 읽어들입니다.
 - **정적 호스팅(GitHub Pages) 로컬 폴더 직접 연결**: 상단의 `로컬 게임 폴더 선택` 버튼으로 내 컴퓨터의 `~/games/windows` 폴더를 브라우저(File System Access API)에 직접 연결해 플레이할 수 있습니다.
 - **게임 폴더 자동 `D:` 가상 하드디스크 마운트 & 세이브 동기화**:
