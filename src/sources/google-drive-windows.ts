@@ -1216,14 +1216,6 @@ export async function writeDriveGameFile(
     bytes,
   });
 
-  if (fileName.toLowerCase() !== "cover.png") {
-    const syncTs = updated.modifiedTime ? Date.parse(updated.modifiedTime) : Date.now();
-    await writeDriveSyncMeta(folderId, {
-      lastSaveSyncAt: Number.isFinite(syncTs) ? syncTs : Date.now(),
-      files: [actualRelPath],
-    });
-  }
-
   return { ok: true, relPath: actualRelPath };
 }
 

@@ -1089,12 +1089,14 @@ export function Player({ session, onExit }: PlayerProps) {
           const channelNr = Array.isArray(info) ? info[0] : 0;
           if (channelNr === 0 && hasDDriveRef.current && baselineReadyRef.current && game) {
             lastIdeWriteAtRef.current = Date.now();
-            // Schedule debounced auto-sync after Windows 98 finishes flushing D: sectors
-            if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
-            autoSyncTimerRef.current = window.setTimeout(() => {
-              if (cancelled) return;
-              void syncSavesRef.current({ silentIfNoChange: true, isAuto: true });
-            }, 2200);
+            // Non-starving trigger: never let continuous C: (hda) writes postpone D: save detection forever
+            if (!autoSyncTimerRef.current) {
+              autoSyncTimerRef.current = window.setTimeout(() => {
+                autoSyncTimerRef.current = null;
+                if (cancelled) return;
+                void syncSavesRef.current({ silentIfNoChange: true, isAuto: true });
+              }, 1800);
+            }
           }
         });
       } catch (err) {
@@ -1269,7 +1271,7 @@ export function Player({ session, onExit }: PlayerProps) {
               game,
               packed.bytes,
               (loaded, total) => {
-                if (!isAuto && total > 0) {
+                if (total > 0) {
                   const pct = Math.min(100, Math.round((loaded / total) * 100));
                   showToast(`☁️ Drive ${slotLabel} 업로드 중... (${pct}%)`, 15000);
                 }
@@ -1390,15 +1392,17 @@ export function Player({ session, onExit }: PlayerProps) {
             return changed.length;
           }
 
+          const names = changed
+            .slice(0, 2)
+            .map((c) => c.relPath)
+            .join(", ");
+          const suffix = changed.length > 2 ? ` 외 ${changed.length - 2}건` : "";
+
+          // Show instant feedback the moment an in-game save is detected!
+          showToast(`💾 세이브 감지 (${names}${suffix}) · 자동 저장 중...`, 8000);
+
+          // Advance baseline immediately so concurrent polls never double-trigger while uploading
           for (const item of changed) {
-            if (canWriteLocalServer) {
-              await uploadLocalWindowsFile(game.id, item.relPath, item.data);
-            } else if (canWriteGoogleDrive) {
-              await writeDriveGameFile(game, item.relPath, item.data);
-            } else {
-              await writeBrowserGameFile(game.id, item.relPath, item.data);
-            }
-            // Update baseline signature so this exact version isn't uploaded again
             baselineFilesRef.current.set(item.relPath.toUpperCase(), {
               origPath: item.relPath,
               size: item.data.byteLength,
@@ -1409,11 +1413,26 @@ export function Player({ session, onExit }: PlayerProps) {
             });
           }
 
-          const names = changed
-            .slice(0, 2)
-            .map((c) => c.relPath)
-            .join(", ");
-          const suffix = changed.length > 2 ? ` 외 ${changed.length - 2}건` : "";
+          // 1. Save compact Auto-Slot snapshot FIRST while game is active (fast 0.5s resume on next launch)
+          let savedSnap = false;
+          if (!hasExitSentinel && !skipSnapshot && isSafeToSnapshotGame().safe) {
+            savedSnap = await saveLiveGameSnapshotInternal({
+              slot: 0,
+              isAuto: true,
+              label: `${names}${suffix}`,
+            });
+          }
+
+          // 2. Also back up raw D: save files to Local Folder / Google Drive
+          for (const item of changed) {
+            if (canWriteLocalServer) {
+              await uploadLocalWindowsFile(game.id, item.relPath, item.data);
+            } else if (canWriteGoogleDrive) {
+              await writeDriveGameFile(game, item.relPath, item.data);
+            } else {
+              await writeBrowserGameFile(game.id, item.relPath, item.data);
+            }
+          }
 
           if (hasExitSentinel) {
             const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
@@ -1422,18 +1441,7 @@ export function Player({ session, onExit }: PlayerProps) {
             return changed.length;
           }
 
-          // Automatically capture compact delta-gzip live snapshot into Slot 0 while game is still active
-          if (!skipSnapshot && isSafeToSnapshotGame().safe) {
-            const savedSnap = await saveLiveGameSnapshotInternal({
-              slot: 0,
-              isAuto: true,
-              label: `${names}${suffix}`,
-            });
-            if (!savedSnap) {
-              const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
-              showToast(`${targetLabel} 세이브 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
-            }
-          } else {
+          if (!savedSnap) {
             const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
             showToast(`${targetLabel} 세이브 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
           }
@@ -1543,7 +1551,8 @@ export function Player({ session, onExit }: PlayerProps) {
     beginAutoExitRef.current = beginAutoExit;
   }, [beginAutoExit]);
 
-  // Auto-sync when browser tab becomes hidden (user switches tabs/apps after saving)
+  // Auto-sync when browser tab becomes hidden + lightweight 3s fallback poll so Win98 lazy-writes
+  // or starved IDE timers can never miss an in-game save.
   useEffect(() => {
     if (!game || bootPhase !== "running") return;
     const onVisChange = () => {
@@ -1552,8 +1561,37 @@ export function Player({ session, onExit }: PlayerProps) {
       }
     };
     document.addEventListener("visibilitychange", onVisChange);
-    return () => document.removeEventListener("visibilitychange", onVisChange);
-  }, [game, bootPhase]);
+
+    const pollId = window.setInterval(() => {
+      if (
+        !hasDDriveRef.current ||
+        !baselineReadyRef.current ||
+        syncInFlightRef.current ||
+        snapshotInFlightRef.current ||
+        autoExitStartedRef.current ||
+        isPausedRef.current
+      ) {
+        return;
+      }
+      const hdbBuf = getLiveHdbBuffer();
+      if (!hdbBuf || hdbBuf.byteLength <= 512) return;
+      try {
+        const { changed, hasExitSentinel } = diffFat16BufferFast(hdbBuf, baselineFilesRef.current);
+        if (changed.length > 0) {
+          void syncSavesRef.current({ silentIfNoChange: true, isAuto: true });
+        } else if (hasExitSentinel) {
+          beginAutoExitRef.current("process");
+        }
+      } catch {
+        // ignore poll diff errors
+      }
+    }, 3000);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisChange);
+      window.clearInterval(pollId);
+    };
+  }, [game, bootPhase, getLiveHdbBuffer]);
 
   // Fallback game-exit detector for existing snapshots (detects return to bare Win98 teal desktop)
   useEffect(() => {
