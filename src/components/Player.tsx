@@ -1,0 +1,1439 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import fileDialog from "file-dialog";
+import { saveAs } from "file-saver";
+import { useCallback, useEffect, useRef, useState } from "preact/hooks";
+import { V86, V86Options } from "v86";
+
+const BOOT_ORDER_HDD_FIRST = 0x132;
+const BOOT_ORDER_CD_FIRST = 0x123;
+const BOOT_ORDER_FD_FIRST = 0x321;
+
+const MOUSE_SENS_STORAGE_KEY = "web-windows:mouse-sensitivity";
+const DEFAULT_MOUSE_SENSITIVITY = 0.4;
+const MOUSE_SENS_PRESETS = [0.2, 0.35, 0.5, 0.75, 1.0] as const;
+
+function loadSavedMouseSensitivity(): number {
+  try {
+    const raw = window.localStorage.getItem(MOUSE_SENS_STORAGE_KEY);
+    const val = raw ? Number(raw) : NaN;
+    if (Number.isFinite(val) && val >= 0.1 && val <= 2.0) return val;
+  } catch {
+    // ignore storage errors
+  }
+  return DEFAULT_MOUSE_SENSITIVITY;
+}
+
+/**
+ * Peek at a v86 state buffer header to extract exact RAM & VRAM sizes and whether hdb is present.
+ * Ensures restoring a snapshot always matches the saved hardware config with zero mismatch errors.
+ */
+function inspectV86StateHeader(stateBuf: ArrayBuffer): {
+  memorySize?: number;
+  vgaMemorySize?: number;
+  hasHdb?: boolean;
+} {
+  try {
+    if (stateBuf.byteLength < 16) return {};
+    const dv = new DataView(stateBuf);
+    const infoLen = dv.getInt32(12, true);
+    if (infoLen <= 0 || 16 + infoLen > stateBuf.byteLength) return {};
+    const headerJson = new TextDecoder("utf-8").decode(new Uint8Array(stateBuf, 16, infoLen));
+    const parsed = JSON.parse(headerJson) as { state?: any[] };
+    const st = parsed?.state;
+    if (!Array.isArray(st)) return {};
+    const memorySize = typeof st[0] === "number" && st[0] >= 16 * 1024 * 1024 ? st[0] : undefined;
+    const vgaMemorySize =
+      Array.isArray(st[52]) && typeof st[52][0] === "number" && st[52][0] >= 256 * 1024
+        ? st[52][0]
+        : undefined;
+    const hasHdb = Boolean(Array.isArray(st[85]?.[0]?.[1]) && st[85][0][1][28]);
+    return { memorySize, vgaMemorySize, hasHdb };
+  } catch {
+    return {};
+  }
+}
+
+import {
+  LaunchSession,
+  fetchLocalGameBundle,
+  formatBytes,
+  loadLocalGameSnapshot,
+  loadLocalOsSnapshot,
+  resetLocalWindowsFiles,
+  saveLocalGameSnapshot,
+  saveLocalOsSnapshot,
+  uploadLocalWindowsFile,
+} from "../config/catalog";
+import {
+  getBrowserGameCdromFile,
+  getBrowserGameDirHandle,
+  getBrowserGameStandaloneDiskFile,
+  getBrowserOsFile,
+  loadBrowserGameSnapshot,
+  loadBrowserOsSnapshot,
+  readBrowserGameFolderFiles,
+  resetBrowserGameFiles,
+  saveBrowserGameSnapshot,
+  saveBrowserOsSnapshot,
+  writeBrowserGameFile,
+} from "../fs/browser-local-dir";
+import {
+  VirtualFileEntry,
+  buildFat16DiskImage,
+  diffVirtualFiles,
+  extractFat16DiskImage,
+} from "../fs/fat16-image";
+import { loadIdbSnapshot, saveIdbSnapshot } from "../fs/state-storage";
+import {
+  CODE_TO_XT_SCANCODE,
+  buildComboScancodes,
+  toScancodeBytes,
+} from "../vm/scancodes";
+import {
+  VirtualCdAudioController,
+  buildMinimalIso9660,
+  createVirtualCdAudio,
+} from "../vm/virtual-cdaudio";
+
+export interface PlayerProps {
+  session: LaunchSession;
+  onExit: () => void;
+}
+
+type BootPhase = "preparing" | "booting" | "running" | "error";
+
+export function Player({ session, onExit }: PlayerProps) {
+  const { game, osImage, ramMb, vgaRamMb, restoreSnapshot, snapshotKind } = session;
+
+  const screenContainerRef = useRef<HTMLDivElement>(null);
+  const screenWrapRef = useRef<HTMLDivElement>(null);
+  const emulatorRef = useRef<V86 | null>(null);
+  const hdbBufferRef = useRef<ArrayBuffer | null>(null);
+  const virtualCdAudioRef = useRef<VirtualCdAudioController | null>(null);
+  const virtualCdIsoRef = useRef<ArrayBuffer | null>(null);
+  const initialFilesRef = useRef<Map<string, Uint8Array>>(new Map());
+  const toastTimerRef = useRef<number | null>(null);
+  const diskLedTimerRef = useRef<number | null>(null);
+
+  const [bootPhase, setBootPhase] = useState<BootPhase>("preparing");
+  const [statusMessage, setStatusMessage] = useState<string>("가상 머신 초기화 준비 중...");
+  const [progressPct, setProgressPct] = useState<number>(0);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [menuOpen, setMenuOpen] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
+  const [isMuted, setIsMuted] = useState<boolean>(false);
+  const isMutedRef = useRef<boolean>(false);
+  const [isPointerLocked, setIsPointerLocked] = useState<boolean>(false);
+  const [mouseSensitivity, setMouseSensitivity] = useState<number>(loadSavedMouseSensitivity);
+  const mouseSensitivityRef = useRef<number>(mouseSensitivity);
+  const [pixelated, setPixelated] = useState<boolean>(false);
+  const [diskActive, setDiskActive] = useState<boolean>(false);
+  const [vmResolution, setVmResolution] = useState<{ w: number; h: number }>({ w: 640, h: 480 });
+  const vmResolutionRef = useRef<{ w: number; h: number }>({ w: 640, h: 480 });
+  const [mountedCdromName, setMountedCdromName] = useState<string | null>(
+    game?.cdromFile ||
+      game?.customCdromFile?.name ||
+      (game?.cdAudioTracks?.length ? `CD-Audio (${game.cdAudioTracks.length}곡)` : null),
+  );
+  const [playingBgmTrack, setPlayingBgmTrack] = useState<{ track: number; fileName: string } | null>(
+    null,
+  );
+  const [hasDDrive, setHasDDrive] = useState<boolean>(false);
+  const [showHintBanner, setShowHintBanner] = useState<boolean>(Boolean(game && !restoreSnapshot));
+  const [isBusyAction, setIsBusyAction] = useState<boolean>(false);
+  const [toast, setToast] = useState<{ active: boolean; text: string }>({
+    active: false,
+    text: "",
+  });
+
+  const displayTitle = game ? game.title : osImage?.name || "Windows 데스크톱";
+
+  const showToast = useCallback((text: string, durationMs = 2600) => {
+    setToast({ active: true, text });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((prev) => ({ ...prev, active: false }));
+    }, durationMs);
+  }, []);
+
+  /**
+   * Read the live D: (hdb) ArrayBuffer from v86's IDE controller (handles post-restore_state too)
+   */
+  const getLiveHdbBuffer = useCallback((): ArrayBuffer | null => {
+    const emu: any = emulatorRef.current;
+    const ideBuf = emu?.v86?.cpu?.devices?.ide?.primary?.slave?.buffer?.buffer;
+    if (ideBuf instanceof ArrayBuffer) {
+      return ideBuf;
+    }
+    return hdbBufferRef.current;
+  }, []);
+
+  /**
+   * Fit v86 VGA canvas / text screen cleanly inside the available viewport
+   */
+  const fitScreen = useCallback((targetW?: number, targetH?: number) => {
+    const wrap = screenWrapRef.current;
+    const container = screenContainerRef.current;
+    if (!wrap || !container) return;
+
+    const canvas = container.querySelector("canvas") as HTMLCanvasElement | null;
+    const w = targetW || (canvas && canvas.width > 0 ? canvas.width : vmResolutionRef.current.w) || 640;
+    const h = targetH || (canvas && canvas.height > 0 ? canvas.height : vmResolutionRef.current.h) || 480;
+
+    const availW = wrap.clientWidth;
+    const availH = wrap.clientHeight;
+    if (availW <= 0 || availH <= 0) return;
+
+    // 4:3 correction for classic 640x400 / 720x400 VGA text modes
+    const aspect = w === 720 && h === 400 ? 4 / 3 : w / h;
+    let drawW = availW;
+    let drawH = drawW / aspect;
+    if (drawH > availH) {
+      drawH = availH;
+      drawW = drawH * aspect;
+    }
+
+    container.style.setProperty("--vm-screen-width", `${Math.floor(drawW)}px`);
+    container.style.setProperty("--vm-screen-height", `${Math.floor(drawH)}px`);
+  }, []);
+
+  useEffect(() => {
+    fitScreen();
+    const onResize = () => fitScreen();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [fitScreen]);
+
+  // Track pointer lock changes
+  useEffect(() => {
+    const onPlChange = () => {
+      setIsPointerLocked(Boolean(document.pointerLockElement));
+    };
+    document.addEventListener("pointerlockchange", onPlChange);
+    return () => document.removeEventListener("pointerlockchange", onPlChange);
+  }, []);
+
+  // Automatically unlock/resume Web Audio on any user gesture (handles Chrome/Safari autoplay policy
+  // even after async snapshot fetches or while Pointer Lock is already active)
+  useEffect(() => {
+    const unlockAudio = () => {
+      if (isMutedRef.current) return;
+      const emu: any = emulatorRef.current;
+      const audioCtx: AudioContext | undefined = emu?.speaker_adapter?.audio_context;
+      if (audioCtx && audioCtx.state !== "running") {
+        audioCtx.resume().catch(() => {});
+      }
+      virtualCdAudioRef.current?.unlock();
+    };
+    window.addEventListener("pointerdown", unlockAudio, true);
+    window.addEventListener("mousedown", unlockAudio, true);
+    window.addEventListener("keydown", unlockAudio, true);
+    window.addEventListener("touchstart", unlockAudio, true);
+    return () => {
+      window.removeEventListener("pointerdown", unlockAudio, true);
+      window.removeEventListener("mousedown", unlockAudio, true);
+      window.removeEventListener("keydown", unlockAudio, true);
+      window.removeEventListener("touchstart", unlockAudio, true);
+    };
+  }, []);
+
+  // Korean IME defense: v86 drops keydown/keyup when e.keyCode === 229 or e.key === "Process"
+  useEffect(() => {
+    const pressedImeCodes = new Set<string>();
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const emu = emulatorRef.current;
+      if (!emu || !emu.is_running()) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+
+      const isIme = e.keyCode === 229 || e.key === "Process" || e.key === "Unidentified";
+      if (!isIme || !e.code) return;
+
+      const sc = CODE_TO_XT_SCANCODE[e.code];
+      if (sc === undefined) return;
+
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      pressedImeCodes.add(e.code);
+      emu.keyboard_send_scancodes(toScancodeBytes(sc, true));
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      const emu = emulatorRef.current;
+      if (!emu) return;
+      if (!e.code || !pressedImeCodes.has(e.code)) return;
+
+      const sc = CODE_TO_XT_SCANCODE[e.code];
+      pressedImeCodes.delete(e.code);
+      if (sc === undefined) return;
+
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      emu.keyboard_send_scancodes(toScancodeBytes(sc, false));
+    };
+
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+    };
+  }, []);
+
+  // Main v86 Boot Effect
+  useEffect(() => {
+    let cancelled = false;
+    let instance: V86 | null = null;
+
+    const boot = async () => {
+      try {
+        setBootPhase("preparing");
+        setErrorMessage(null);
+        setProgressPct(5);
+
+        const container = screenContainerRef.current;
+        if (!container) {
+          throw new Error("가상 머신 화면 컨테이너를 초기화할 수 없습니다.");
+        }
+
+        const options: V86Options = {
+          wasm_path: "./static/v86/v86.wasm",
+          memory_size: ramMb * 1024 * 1024,
+          vga_memory_size: vgaRamMb * 1024 * 1024,
+          screen_container: container,
+          bios: { url: "./static/v86/seabios.bin" },
+          vga_bios: { url: "./static/v86/vgabios.bin" },
+          autostart: true,
+          acpi: false,
+          fastboot: true,
+          boot_order: BOOT_ORDER_HDD_FIRST,
+        };
+
+        // 1. Primary Boot Drive (hda / cdrom / fda)
+        if (game?.bootMode === "standalone-hda") {
+          setStatusMessage(`단독 VM 디스크 준비 중: ${game.standaloneDiskFile || game.title}`);
+          if (game.customDiskFile) {
+            options.hda = { buffer: game.customDiskFile as unknown as ArrayBuffer, async: true } as any;
+          } else if (game.sourceType === "browser-dir") {
+            const diskFile = await getBrowserGameStandaloneDiskFile(game.id);
+            if (!diskFile) throw new Error("단독 VM 디스크 파일을 찾을 수 없습니다.");
+            options.hda = { buffer: diskFile as unknown as ArrayBuffer, async: true } as any;
+          } else if (game.standaloneDiskUrl && game.standaloneDiskSize) {
+            options.hda = {
+              url: game.standaloneDiskUrl,
+              async: true,
+              size: game.standaloneDiskSize,
+            };
+          } else {
+            throw new Error("단독 VM 디스크 경로가 올바르지 않습니다.");
+          }
+        } else {
+          if (!osImage) {
+            throw new Error(
+              "구동할 Windows OS 이미지가 선택되지 않았습니다. ~/games/windows/_os 폴더에 win98.img 또는 win95.img를 추가해 주세요.",
+            );
+          }
+
+          setStatusMessage(`OS 디스크 마운트 준비 중: ${osImage.fileName}`);
+          let osV86Image: any;
+          if (osImage.file) {
+            osV86Image = {
+              buffer: osImage.file,
+              async: osImage.kind !== "fda" && osImage.size > 16 * 1024 * 1024,
+            };
+          } else if (osImage.sourceType === "browser-dir") {
+            const osFile = await getBrowserOsFile(osImage.id);
+            if (!osFile) throw new Error(`OS 이미지(${osImage.fileName})를 읽을 수 없습니다.`);
+            osV86Image = {
+              buffer: osFile,
+              async: osImage.kind !== "fda" && osFile.size > 16 * 1024 * 1024,
+            };
+          } else if (osImage.url) {
+            osV86Image =
+              osImage.kind === "fda"
+                ? { url: osImage.url, async: false }
+                : { url: osImage.url, async: true, size: osImage.size };
+          }
+
+          if (osImage.kind === "cdrom") {
+            options.cdrom = osV86Image;
+            options.boot_order = BOOT_ORDER_CD_FIRST;
+          } else if (osImage.kind === "fda") {
+            options.fda = osV86Image;
+            options.boot_order = BOOT_ORDER_FD_FIRST;
+          } else {
+            options.hda = osV86Image;
+            options.boot_order = BOOT_ORDER_HDD_FIRST;
+          }
+        }
+
+        if (cancelled) return;
+        setProgressPct(25);
+
+        // 2. Fast-path: When restoring a game snapshot, load stateBuf first so we can skip
+        // downloading the entire game folder bundle and packing FAT16 on the main thread
+        // (v86 restore_state replaces hdb's SyncBuffer with the exact saved D: drive buffer).
+        let restoredGameSnapshot = false;
+        let snapshotHasHdb = false;
+
+        if (restoreSnapshot) {
+          setStatusMessage("⚡ 저장된 VM 스냅샷 불러오는 중...");
+          setProgressPct(45);
+          try {
+            let stateBuf: ArrayBuffer | null = null;
+            if (snapshotKind === "game" && game) {
+              if (game.sourceType === "local-dir") {
+                stateBuf = await loadLocalGameSnapshot(game.id);
+              } else if (game.sourceType === "browser-dir") {
+                stateBuf = await loadBrowserGameSnapshot(game.id);
+              } else {
+                stateBuf = await loadIdbSnapshot(`game:${game.id}`);
+              }
+            } else if (snapshotKind === "os" && osImage) {
+              if (osImage.sourceType === "local-server") {
+                stateBuf = await loadLocalOsSnapshot(osImage.fileName);
+              } else if (osImage.sourceType === "browser-dir") {
+                stateBuf = await loadBrowserOsSnapshot(osImage.fileName);
+              } else {
+                stateBuf = await loadIdbSnapshot(`os:${osImage.fileName}`);
+              }
+            }
+
+            if (cancelled) return;
+
+            if (stateBuf && stateBuf.byteLength > 0) {
+              const meta = inspectV86StateHeader(stateBuf);
+              if (meta.memorySize) options.memory_size = meta.memorySize;
+              if (meta.vgaMemorySize) options.vga_memory_size = meta.vgaMemorySize;
+              options.initial_state = { buffer: stateBuf };
+
+              if (snapshotKind === "game" && game && meta.hasHdb) {
+                // Placeholder SyncBuffer so v86 instantiates ide.primary.slave;
+                // restore_state() immediately swaps in the full saved D: FAT16 buffer.
+                const placeholder = new ArrayBuffer(512);
+                hdbBufferRef.current = placeholder;
+                options.hdb = { buffer: placeholder };
+                setHasDDrive(true);
+                restoredGameSnapshot = true;
+                snapshotHasHdb = true;
+              }
+            }
+          } catch (snapErr) {
+            console.warn("Snapshot load failed, falling back to cold boot:", snapErr);
+            showToast("스냅샷 불러오기 실패 — 일반 부팅으로 전환합니다.");
+          }
+        }
+
+        if (cancelled) return;
+
+        // 3. Pack local game folder into writable FAT16 D: (hdb) when not restored from snapshot
+        if (!restoredGameSnapshot && game && game.bootMode === "os-plus-hdb" && game.hasFolderFiles) {
+          setStatusMessage(`게임 폴더를 D: 가상 하드디스크로 패킹하는 중...`);
+          let entries: VirtualFileEntry[] = [];
+          if (game.sourceType === "browser-dir") {
+            entries = await readBrowserGameFolderFiles(game.id, (loaded, total) => {
+              if (total > 0) {
+                setProgressPct(25 + Math.round((loaded / total) * 35));
+              }
+            });
+          } else if (game.bundleUrl) {
+            entries = await fetchLocalGameBundle(game.bundleUrl, (loaded, total) => {
+              if (total > 0) {
+                setProgressPct(25 + Math.round((loaded / total) * 35));
+              }
+            });
+          }
+
+          if (cancelled) return;
+
+          if (entries.length > 0) {
+            const initialMap = new Map<string, Uint8Array>();
+            for (const entry of entries) {
+              initialMap.set(entry.relPath, new Uint8Array(entry.data));
+            }
+            initialFilesRef.current = initialMap;
+
+            const diskEntries: VirtualFileEntry[] = [...entries];
+            if (game.entry && !entries.some((e) => e.relPath.toUpperCase() === "AUTORUN.BAT")) {
+              const normEntry = game.entry.replace(/\\/g, "/").replace(/^\/+/, "");
+              const slashIdx = normEntry.lastIndexOf("/");
+              const subDir = slashIdx > 0 ? normEntry.slice(0, slashIdx).replace(/\//g, "\\") : "";
+              const exeFile = slashIdx > 0 ? normEntry.slice(slashIdx + 1) : normEntry;
+              const batLines = [
+                "@echo off",
+                "D:",
+                subDir ? `cd \\${subDir}` : "cd \\",
+                `C:\\WINDOWS\\COMMAND\\START.EXE ${exeFile}`,
+                "",
+              ];
+              const batBytes = new TextEncoder().encode(batLines.join("\r\n"));
+              diskEntries.push({ relPath: "AUTORUN.BAT", data: batBytes });
+              initialMap.set("AUTORUN.BAT", new Uint8Array(batBytes));
+            }
+
+            const hdbBuffer = buildFat16DiskImage(diskEntries, {
+              volumeLabel: game.id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 11) || "WINGAME",
+              extraFreeBytes: 8 * 1024 * 1024,
+            });
+            hdbBufferRef.current = hdbBuffer;
+            options.hdb = { buffer: hdbBuffer };
+            setHasDDrive(true);
+          }
+        }
+
+        if (cancelled) return;
+        setProgressPct(75);
+
+        // 4. Mount game CD-ROM (.iso) or Virtual CD-Audio disc on E: if present
+        let cdAudioCtrl: VirtualCdAudioController | null = null;
+        let virtualCdIso: ArrayBuffer | null = null;
+
+        if (game && !options.cdrom) {
+          if (game.customCdromFile) {
+            options.cdrom = {
+              buffer: game.customCdromFile as unknown as ArrayBuffer,
+              async: true,
+            } as any;
+            setMountedCdromName(game.customCdromFile.name);
+          } else if (game.sourceType === "browser-dir" && game.cdromFile) {
+            const cdFile = await getBrowserGameCdromFile(game.id);
+            if (cdFile) {
+              options.cdrom = { buffer: cdFile as unknown as ArrayBuffer, async: true } as any;
+              setMountedCdromName(game.cdromFile);
+            }
+          } else if (game.cdromUrl && game.cdromSize) {
+            options.cdrom = {
+              url: game.cdromUrl,
+              async: true,
+              size: game.cdromSize,
+            };
+            setMountedCdromName(game.cdromFile || "GAME.ISO");
+          } else if (game.cdAudioTracks && game.cdAudioTracks.length > 0) {
+            virtualCdIso = buildMinimalIso9660(game.cdAudioVolumeLabel || game.id.toUpperCase());
+            virtualCdIsoRef.current = virtualCdIso;
+            options.cdrom = { buffer: virtualCdIso };
+            setMountedCdromName(`CD-Audio (${game.cdAudioTracks.length}곡)`);
+          }
+        }
+
+        if (game?.cdAudioTracks && game.cdAudioTracks.length > 0) {
+          cdAudioCtrl = createVirtualCdAudio(game.cdAudioTracks, {
+            initialMuted: isMutedRef.current,
+            onTrackChange: (track) => {
+              if (!cancelled) setPlayingBgmTrack(track);
+            },
+          });
+          virtualCdAudioRef.current = cdAudioCtrl;
+          (window as any).__webWindowsCdAudio = cdAudioCtrl;
+        }
+
+        if (cancelled) return;
+        setBootPhase("booting");
+        setStatusMessage(
+          options.initial_state
+            ? "⚡ 스냅샷 상태 즉시 복원 중..."
+            : "x86 WebAssembly CPU 및 BIOS 초기화 중...",
+        );
+        setProgressPct(85);
+
+        instance = new V86(options);
+        emulatorRef.current = instance;
+
+        // Scale relative PS/2 mouse deltas with sub-pixel accumulation so Windows 98 cursor
+        // speed feels natural on macOS trackpads and high-DPI mice.
+        const emuBus: any = (instance as any).bus;
+        if (emuBus && typeof emuBus.send === "function") {
+          const origSend = emuBus.send.bind(emuBus);
+          let remX = 0;
+          let remY = 0;
+          emuBus.send = (name: string, value: any, ...rest: any[]) => {
+            if (name === "mouse-delta" && Array.isArray(value) && value.length >= 2) {
+              const scale = mouseSensitivityRef.current;
+              remX += value[0] * scale;
+              remY += value[1] * scale;
+              const dx = Math.trunc(remX);
+              const dy = Math.trunc(remY);
+              remX -= dx;
+              remY -= dy;
+              if (dx === 0 && dy === 0) return;
+              return origSend(name, [dx, dy], ...rest);
+            }
+            return origSend(name, value, ...rest);
+          };
+        }
+
+        instance.add_listener("download-progress", (e) => {
+          if (cancelled) return;
+          if (e.lengthComputable && e.total > 0) {
+            const pct = Math.round((e.loaded / e.total) * 100);
+            setStatusMessage(`에셋 로딩 중: ${e.file_name} (${pct}%)`);
+          }
+        });
+
+        instance.add_listener("download-error", (e) => {
+          if (cancelled) return;
+          setErrorMessage(`파일 다운로드 실패: ${e.file_name}`);
+          setBootPhase("error");
+        });
+
+        instance.add_listener("emulator-ready", () => {
+          if (cancelled) return;
+          setProgressPct(100);
+          setBootPhase("running");
+          fitScreen();
+
+          // Attach virtual Red Book CD-Audio ATAPI handler before guest accesses E:
+          if (cdAudioCtrl) {
+            cdAudioCtrl.attach(instance);
+            if (virtualCdIso) {
+              cdAudioCtrl.ensureCdromInserted(instance, virtualCdIso);
+            }
+          }
+
+          // Ensure Web Audio is unlocked and SB16 DAC sampling rate is synced after snapshot restore
+          const emuAny: any = instance;
+          if (!isMutedRef.current) {
+            const audioCtx: AudioContext | undefined = emuAny?.speaker_adapter?.audio_context;
+            if (audioCtx && audioCtx.state !== "running") {
+              audioCtx.resume().catch(() => {});
+            }
+            cdAudioCtrl?.unlock();
+          }
+          const sb16 = emuAny?.v86?.cpu?.devices?.sb16;
+          if (sb16 && typeof sb16.sampling_rate === "number" && sb16.sampling_rate > 0) {
+            emuAny?.bus?.send?.("dac-tell-sampling-rate", sb16.sampling_rate);
+          }
+
+          if (snapshotHasHdb) {
+            // Capture baseline D: file list lazily after startup so save-sync diff works with 0ms startup delay
+            window.setTimeout(() => {
+              if (cancelled) return;
+              const liveBuf = getLiveHdbBuffer();
+              if (liveBuf && liveBuf.byteLength > 512) {
+                try {
+                  initialFilesRef.current = extractFat16DiskImage(liveBuf);
+                } catch {
+                  // ignore baseline extract error
+                }
+              }
+            }, 1500);
+          }
+        });
+
+        instance.add_listener("screen-set-size", ([w, h]) => {
+          if (cancelled) return;
+          if (w > 0 && h > 0) {
+            vmResolutionRef.current = { w, h };
+            setVmResolution({ w, h });
+            requestAnimationFrame(() => fitScreen(w, h));
+          }
+        });
+
+        instance.add_listener("ide-write-end", () => {
+          if (cancelled) return;
+          setDiskActive(true);
+          if (diskLedTimerRef.current) window.clearTimeout(diskLedTimerRef.current);
+          diskLedTimerRef.current = window.setTimeout(() => setDiskActive(false), 400);
+        });
+      } catch (err) {
+        if (!cancelled) {
+          setErrorMessage(err instanceof Error ? err.message : "VM 초기화 중 오류가 발생했습니다.");
+          setBootPhase("error");
+        }
+      }
+    };
+
+    boot();
+
+    return () => {
+      cancelled = true;
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (diskLedTimerRef.current) window.clearTimeout(diskLedTimerRef.current);
+      if (virtualCdAudioRef.current) {
+        virtualCdAudioRef.current.destroy();
+        virtualCdAudioRef.current = null;
+      }
+      virtualCdIsoRef.current = null;
+      delete (window as any).__webWindowsCdAudio;
+      if (instance) {
+        try {
+          instance.destroy();
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+      emulatorRef.current = null;
+      hdbBufferRef.current = null;
+    };
+  }, [game, osImage, ramMb, vgaRamMb, restoreSnapshot, snapshotKind]);
+
+  /**
+   * Extract changed/created files from FAT16 D: drive and write them back to local folder
+   */
+  const handleSyncSaves = useCallback(
+    async (silentIfNoChange = false): Promise<number> => {
+      if (!game || !hasDDrive) {
+        if (!silentIfNoChange) showToast("동기화할 D: 드라이브 게임 폴더가 없습니다.");
+        return 0;
+      }
+
+      const hdbBuf = getLiveHdbBuffer();
+      if (!hdbBuf) {
+        if (!silentIfNoChange) showToast("D: 드라이브 버퍼를 읽을 수 없습니다.");
+        return 0;
+      }
+
+      setIsBusyAction(true);
+      try {
+        const currentFiles = extractFat16DiskImage(hdbBuf);
+        const changed = diffVirtualFiles(initialFilesRef.current, currentFiles).filter(
+          (item) => item.relPath.toUpperCase() !== "AUTORUN.BAT",
+        );
+
+        if (changed.length === 0) {
+          if (!silentIfNoChange) {
+            showToast("변경된 세이브 파일이 없습니다.");
+          }
+          return 0;
+        }
+
+        const canWriteLocalServer = game.sourceType === "local-dir";
+        const canWriteBrowserDir =
+          game.sourceType === "browser-dir" && Boolean(getBrowserGameDirHandle(game.id));
+
+        if (!canWriteLocalServer && !canWriteBrowserDir) {
+          // Fallback: download modified files individually
+          for (const item of changed) {
+            const copy = new Uint8Array(item.data.byteLength);
+            copy.set(item.data);
+            saveAs(new Blob([copy]), item.relPath.split("/").pop() || "save.dat");
+          }
+          showToast(`변경된 파일 ${changed.length}개를 다운로드했습니다.`);
+          return changed.length;
+        }
+
+        for (const item of changed) {
+          if (canWriteLocalServer) {
+            await uploadLocalWindowsFile(game.id, item.relPath, item.data);
+          } else {
+            await writeBrowserGameFile(game.id, item.relPath, item.data);
+          }
+          // Update baseline snapshot
+          initialFilesRef.current.set(item.relPath, new Uint8Array(item.data));
+        }
+
+        const names = changed
+          .slice(0, 3)
+          .map((c) => c.relPath)
+          .join(", ");
+        const suffix = changed.length > 3 ? ` 외 ${changed.length - 3}건` : "";
+        showToast(`💾 로컬 폴더 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
+        return changed.length;
+      } catch (err) {
+        showToast(
+          `세이브 동기화 실패: ${err instanceof Error ? err.message : "알 수 없는 오류"}`,
+          3500,
+        );
+        return 0;
+      } finally {
+        setIsBusyAction(false);
+      }
+    },
+    [game, hasDDrive, getLiveHdbBuffer, showToast],
+  );
+
+  const handleResetSaves = useCallback(async () => {
+    if (!game) return;
+    if (!confirm("로컬 폴더의 세이브 파일을 초기 백업 상태로 복원하시겠습니까?")) return;
+    setIsBusyAction(true);
+    try {
+      if (game.sourceType === "local-dir") {
+        await resetLocalWindowsFiles(game.id);
+      } else if (game.sourceType === "browser-dir") {
+        await resetBrowserGameFiles(game.id);
+      }
+      showToast("🔄 초기 세이브 백업으로 복원했습니다. 재시작 시 반영됩니다.");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "세이브 초기화 실패");
+    } finally {
+      setIsBusyAction(false);
+    }
+  }, [game, showToast]);
+
+  const handleSaveSnapshot = useCallback(async () => {
+    const emu = emulatorRef.current;
+    if (!emu || bootPhase !== "running") return;
+
+    setIsBusyAction(true);
+    showToast("⚡ VM 상태 스냅샷 저장 중...", 10000);
+    try {
+      const stateBuf = await emu.save_state();
+      if (game) {
+        if (game.sourceType === "local-dir") {
+          const res = await saveLocalGameSnapshot(game.id, stateBuf);
+          showToast(`⚡ 게임 스냅샷 저장 완료 (${formatBytes(res.bytes)})`);
+        } else if (game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
+          await saveBrowserGameSnapshot(game.id, stateBuf);
+          showToast(`⚡ 게임 스냅샷 로컬 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+        } else {
+          await saveIdbSnapshot(`game:${game.id}`, stateBuf);
+          showToast(`⚡ 게임 스냅샷 브라우저 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+        }
+      } else if (osImage) {
+        if (osImage.sourceType === "local-server") {
+          const res = await saveLocalOsSnapshot(osImage.fileName, stateBuf);
+          showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(res.bytes)}) — 다음부터 1초 부팅!`);
+        } else if (osImage.sourceType === "browser-dir") {
+          await saveBrowserOsSnapshot(osImage.fileName, stateBuf);
+          showToast(`⚡ OS 부팅 스냅샷 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+        } else {
+          await saveIdbSnapshot(`os:${osImage.fileName}`, stateBuf);
+          showToast(`⚡ OS 스냅샷 브라우저 저장 완료 (${formatBytes(stateBuf.byteLength)})`);
+        }
+      }
+    } catch (err) {
+      showToast(`스냅샷 저장 실패: ${err instanceof Error ? err.message : "오류"}`, 3500);
+    } finally {
+      setIsBusyAction(false);
+    }
+  }, [bootPhase, game, osImage, showToast]);
+
+  const handleLoadSnapshot = useCallback(async () => {
+    const emu = emulatorRef.current;
+    if (!emu || bootPhase !== "running") return;
+
+    setIsBusyAction(true);
+    showToast("⚡ VM 스냅샷 복원 중...", 10000);
+    try {
+      let stateBuf: ArrayBuffer | null = null;
+      if (game) {
+        if (game.sourceType === "local-dir") {
+          stateBuf = await loadLocalGameSnapshot(game.id);
+        } else if (game.sourceType === "browser-dir") {
+          stateBuf = await loadBrowserGameSnapshot(game.id);
+        } else {
+          stateBuf = await loadIdbSnapshot(`game:${game.id}`);
+        }
+      } else if (osImage) {
+        if (osImage.sourceType === "local-server") {
+          stateBuf = await loadLocalOsSnapshot(osImage.fileName);
+        } else if (osImage.sourceType === "browser-dir") {
+          stateBuf = await loadBrowserOsSnapshot(osImage.fileName);
+        } else {
+          stateBuf = await loadIdbSnapshot(`os:${osImage.fileName}`);
+        }
+      }
+
+      if (!stateBuf) {
+        showToast("저장된 스냅샷이 없습니다.");
+        return;
+      }
+
+      await emu.restore_state(stateBuf);
+      if (virtualCdAudioRef.current) {
+        virtualCdAudioRef.current.attach(emu);
+        if (virtualCdIsoRef.current) {
+          virtualCdAudioRef.current.ensureCdromInserted(emu, virtualCdIsoRef.current);
+        }
+      }
+      showToast("⚡ 스냅샷 상태로 즉시 복원했습니다!");
+    } catch (err) {
+      showToast(`스냅샷 복원 실패: ${err instanceof Error ? err.message : "저장된 스냅샷 없음"}`, 3200);
+    } finally {
+      setIsBusyAction(false);
+    }
+  }, [bootPhase, game, osImage, showToast]);
+
+  const handleSwapCdrom = useCallback(async () => {
+    const emu = emulatorRef.current;
+    if (!emu) return;
+    const files = await fileDialog({ accept: ".iso" });
+    if (!files || !files[0]) return;
+    const file = files[0];
+    try {
+      await emu.set_cdrom({ buffer: file as unknown as ArrayBuffer, async: true } as any);
+      setMountedCdromName(file.name);
+      showToast(`💿 CD-ROM 교체 완료: ${file.name}`);
+    } catch (err) {
+      showToast(`CD-ROM 마운트 실패: ${err instanceof Error ? err.message : "오류"}`);
+    }
+  }, [showToast]);
+
+  const handleCaptureCover = useCallback(async () => {
+    const container = screenContainerRef.current;
+    const canvas = container?.querySelector("canvas") as HTMLCanvasElement | null;
+    if (!canvas || canvas.width === 0) {
+      showToast("캡처할 화면 캔버스가 아직 준비되지 않았습니다.");
+      return;
+    }
+
+    canvas.toBlob(async (blob) => {
+      if (!blob) return;
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (game && game.sourceType === "local-dir") {
+        await uploadLocalWindowsFile(game.id, "cover.png", bytes);
+        showToast("🖼️ 현재 화면을 cover.png로 저장했습니다.");
+      } else if (game && game.sourceType === "browser-dir" && getBrowserGameDirHandle(game.id)) {
+        await writeBrowserGameFile(game.id, "cover.png", bytes);
+        showToast("🖼️ 현재 화면을 로컬 폴더의 cover.png로 저장했습니다.");
+      } else {
+        saveAs(blob, `${game?.id || "windows"}-cover.png`);
+        showToast("🖼️ 스크린샷을 다운로드했습니다.");
+      }
+    }, "image/png");
+  }, [game, showToast]);
+
+  const handleTogglePause = useCallback(async () => {
+    const emu = emulatorRef.current;
+    if (!emu) return;
+    if (isPaused) {
+      await emu.run();
+      setIsPaused(false);
+      virtualCdAudioRef.current?.setVmPaused(false);
+      showToast("▶️ 에뮬레이션 재개");
+    } else {
+      await emu.stop();
+      setIsPaused(true);
+      virtualCdAudioRef.current?.setVmPaused(true);
+      showToast("⏸️ 에뮬레이션 일시정지");
+    }
+  }, [isPaused, showToast]);
+
+  const handleToggleMute = useCallback(() => {
+    const emu: any = emulatorRef.current;
+    const audioCtx: AudioContext | undefined = emu?.speaker_adapter?.audio_context;
+    if (isMuted) {
+      isMutedRef.current = false;
+      audioCtx?.resume().catch(() => {});
+      virtualCdAudioRef.current?.setMuted(false);
+      virtualCdAudioRef.current?.unlock();
+      setIsMuted(false);
+      showToast("🔊 사운드 켜짐");
+    } else {
+      isMutedRef.current = true;
+      audioCtx?.suspend().catch(() => {});
+      virtualCdAudioRef.current?.setMuted(true);
+      setIsMuted(true);
+      showToast("🔇 사운드 음소거");
+    }
+  }, [isMuted, showToast]);
+
+  const handleSendCombo = useCallback(
+    (label: string, codes: string[]) => {
+      const emu = emulatorRef.current;
+      if (!emu) return;
+      emu.keyboard_send_scancodes(buildComboScancodes(codes));
+      showToast(`⌨️ ${label} 전송`, 1400);
+      setMenuOpen(false);
+    },
+    [showToast],
+  );
+
+  const handleChangeMouseSensitivity = useCallback(
+    (next: number) => {
+      mouseSensitivityRef.current = next;
+      setMouseSensitivity(next);
+      try {
+        window.localStorage.setItem(MOUSE_SENS_STORAGE_KEY, String(next));
+      } catch {
+        // ignore storage errors
+      }
+      showToast(`🖱️ 마우스 감도 ${Math.round(next * 100)}%`, 1400);
+    },
+    [showToast],
+  );
+
+  const handleLockMouse = useCallback(() => {
+    const emu = emulatorRef.current;
+    if (!emu) return;
+    try {
+      emu.lock_mouse();
+      showToast("🖱️ 마우스 캡처 활성화 (ESC로 해제)", 2000);
+    } catch {
+      showToast("화면을 클릭한 뒤 다시 시도해 주세요.");
+    }
+  }, [showToast]);
+
+  const handleFullscreen = useCallback(() => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  const handleRestartVm = useCallback(() => {
+    const emu = emulatorRef.current;
+    if (!emu) return;
+    if (!confirm("가상 머신을 재부팅하시겠습니까? (저장하지 않은 메모리는 초기화됩니다)")) return;
+    emu.restart();
+    showToast("🔄 가상 머신 재부팅 중...");
+    setMenuOpen(false);
+  }, [showToast]);
+
+  const handleSafeExit = useCallback(async () => {
+    if (game && hasDDrive && bootPhase === "running") {
+      const hdbBuf = getLiveHdbBuffer();
+      if (hdbBuf) {
+        try {
+          const currentFiles = extractFat16DiskImage(hdbBuf);
+          const changed = diffVirtualFiles(initialFilesRef.current, currentFiles).filter(
+            (item) => item.relPath.toUpperCase() !== "AUTORUN.BAT",
+          );
+          if (changed.length > 0) {
+            const shouldSync = confirm(
+              `D: 드라이브에 변경/생성된 파일이 ${changed.length}개 있습니다.\n종료 전에 로컬 폴더에 동기화하시겠습니까?`,
+            );
+            if (shouldSync) {
+              await handleSyncSaves(false);
+            }
+          }
+        } catch {
+          // Proceed with exit
+        }
+      }
+    }
+    onExit();
+  }, [game, hasDDrive, bootPhase, getLiveHdbBuffer, handleSyncSaves, onExit]);
+
+  return (
+    <div class="game">
+      {/* Side / Top Control Toolbar (matching web-dosbox layout) */}
+      <header class="game__header">
+        <nav class="game__header__nav">
+          {/* Menu Toggle */}
+          <button
+            type="button"
+            class={`game__header__item ${menuOpen ? "bg-sky-500/30 text-sky-300" : ""}`}
+            onClick={() => setMenuOpen((o) => !o)}
+            title="메뉴 열기 / 닫기"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className="size-5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 6.75h16.5M3.75 12h16.5m-16.5 5.25h16.5" />
+            </svg>
+          </button>
+
+          {/* Sync Saves to Local Folder (when D: drive mounted) */}
+          {hasDDrive && (
+            <button
+              type="button"
+              class="game__header__item text-emerald-300"
+              onClick={() => handleSyncSaves(false)}
+              disabled={isBusyAction || bootPhase !== "running"}
+              title="D: 드라이브 세이브 파일을 로컬 폴더에 즉시 동기화"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
+              </svg>
+            </button>
+          )}
+
+          {/* Quick Save VM Snapshot */}
+          <button
+            type="button"
+            class="game__header__item text-sky-300"
+            onClick={handleSaveSnapshot}
+            disabled={isBusyAction || bootPhase !== "running"}
+            title="현재 VM 상태 스냅샷 저장 (다음에 1초 복원)"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="m3.75 13.5 10.5-11.25L12 10.5h8.25L9.75 21.75 12 13.5H3.75Z" />
+            </svg>
+          </button>
+
+          {/* Mouse Lock */}
+          <button
+            type="button"
+            class={`game__header__item ${isPointerLocked ? "bg-sky-500/30 text-sky-300" : ""}`}
+            onClick={handleLockMouse}
+            title="마우스 캡처 (Windows 내부 커서 동기화, ESC로 해제)"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M15.042 21.672 13.684 16.6m0 0-2.51 2.225.569-9.47 5.227 7.917-3.286-.672ZM12 2.25V4.5m5.834.166-1.591 1.591M20.25 10.5H18M7.757 14.743l-1.59 1.59M6 10.5H3.75m4.007-4.243-1.59-1.59" />
+            </svg>
+          </button>
+
+          {/* Pause / Resume */}
+          <button
+            type="button"
+            class={`game__header__item ${isPaused ? "text-amber-400" : ""}`}
+            onClick={handleTogglePause}
+            title={isPaused ? "재개" : "일시정지"}
+          >
+            {isPaused ? (
+              <svg xmlns="http://www.w3.org/2000/svg" fill="currentColor" viewBox="0 0 24 24" className="size-5">
+                <path fillRule="evenodd" d="M4.5 5.653c0-1.427 1.529-2.33 2.779-1.643l11.54 6.347c1.295.712 1.295 2.573 0 3.286L7.28 19.99c-1.25.687-2.779-.217-2.779-1.643V5.653Z" clipRule="evenodd" />
+              </svg>
+            ) : (
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className="size-5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 5.25v13.5m-7.5-13.5v13.5" />
+              </svg>
+            )}
+          </button>
+
+          {/* Mute */}
+          <button
+            type="button"
+            class={`game__header__item ${isMuted ? "text-red-400" : ""}`}
+            onClick={handleToggleMute}
+            title={isMuted ? "음소거 해제" : "음소거"}
+          >
+            {isMuted ? (
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M17.25 9.75 19.5 12m0 0 2.25 2.25M19.5 12l2.25-2.25M19.5 12l-2.25 2.25m-10.5-6 4.72-4.72a.75.75 0 0 1 1.28.53v15.88a.75.75 0 0 1-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.009 9.009 0 0 1 2.25 12c0-.83.112-1.633.322-2.396C2.806 8.756 3.63 8.25 4.51 8.25H6.75Z" />
+              </svg>
+            ) : (
+              <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+                <path strokeLinecap="round" strokeLinejoin="round" d="M19.114 5.636a9 9 0 0 1 0 12.728M16.463 8.288a5.25 5.25 0 0 1 0 7.424M6.75 8.25l4.72-4.72a.75.75 0 0 1 1.28.53v15.88a.75.75 0 0 1-1.28.53l-4.72-4.72H4.51c-.88 0-1.704-.507-1.938-1.354A9.009 9.009 0 0 1 2.25 12c0-.83.112-1.633.322-2.396C2.806 8.756 3.63 8.25 4.51 8.25H6.75Z" />
+              </svg>
+            )}
+          </button>
+
+          {/* Fullscreen */}
+          <button
+            type="button"
+            class="game__header__item"
+            onClick={handleFullscreen}
+            title="전체화면 전환"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15" />
+            </svg>
+          </button>
+
+          {/* Disk Activity LED */}
+          <div
+            class="mt-auto hidden landscape:flex flex-col items-center gap-1 py-2"
+            title={`가상 하드디스크 활동 (${vmResolution.w}x${vmResolution.h})`}
+          >
+            <span
+              class={`w-2 h-2 rounded-full transition-colors ${
+                diskActive ? "bg-emerald-400 shadow-sm shadow-emerald-400" : "bg-gray-700"
+              }`}
+            />
+            <span class="text-[9px] font-mono text-gray-500">HDD</span>
+          </div>
+
+          {/* Exit to Launcher */}
+          <button
+            type="button"
+            class="game__header__item text-red-400 ml-auto landscape:ml-0"
+            onClick={handleSafeExit}
+            title="런처로 돌아가기"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.8} stroke="currentColor" className="size-5">
+              <path strokeLinecap="round" strokeLinejoin="round" d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15m3 0 3-3m0 0-3-3m3 3H9" />
+            </svg>
+          </button>
+        </nav>
+
+        {/* Expandable Action Drawer */}
+        <div class={`game__header__fns ${menuOpen ? "game__header__fns--toggled" : ""}`}>
+          <div class="px-4 py-2 border-b border-gray-700/80">
+            <div class="text-xs font-bold text-sky-300 truncate max-w-[220px]">{displayTitle}</div>
+            <div class="text-[10px] font-mono text-gray-400">
+              {ramMb}MB RAM · {vmResolution.w}×{vmResolution.h}
+              {mountedCdromName ? ` · 💿 ${mountedCdromName}` : ""}
+              {playingBgmTrack ? ` · 🎵 Track ${playingBgmTrack.track}` : ""}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="game__header__fns__item text-sky-300"
+            onClick={() => {
+              setMenuOpen(false);
+              handleSaveSnapshot();
+            }}
+            disabled={isBusyAction || bootPhase !== "running"}
+          >
+            <span>⚡</span>
+            <span>{game ? "게임 스냅샷 저장" : "OS 부팅 완료 스냅샷 저장"}</span>
+          </button>
+
+          <button
+            type="button"
+            class="game__header__fns__item"
+            onClick={() => {
+              setMenuOpen(false);
+              handleLoadSnapshot();
+            }}
+            disabled={isBusyAction || bootPhase !== "running"}
+          >
+            <span>⏪</span>
+            <span>저장된 스냅샷 즉시 복원</span>
+          </button>
+
+          {hasDDrive && (
+            <>
+              <div class="my-1 border-t border-gray-700/70" />
+              <button
+                type="button"
+                class="game__header__fns__item text-emerald-300"
+                onClick={() => {
+                  setMenuOpen(false);
+                  handleSyncSaves(false);
+                }}
+                disabled={isBusyAction || bootPhase !== "running"}
+              >
+                <span>💾</span>
+                <span>D: 드라이브 세이브 로컬 동기화</span>
+              </button>
+              <button
+                type="button"
+                class="game__header__fns__item text-amber-300"
+                onClick={() => {
+                  setMenuOpen(false);
+                  handleResetSaves();
+                }}
+                disabled={isBusyAction}
+              >
+                <span>🔄</span>
+                <span>세이브 초기 백업으로 복원</span>
+              </button>
+            </>
+          )}
+
+          <div class="my-1 border-t border-gray-700/70" />
+
+          <button
+            type="button"
+            class="game__header__fns__item"
+            onClick={() => {
+              setMenuOpen(false);
+              handleSwapCdrom();
+            }}
+            disabled={bootPhase !== "running"}
+          >
+            <span>💿</span>
+            <span>CD-ROM (.iso) 교체 / 마운트...</span>
+          </button>
+
+          <button
+            type="button"
+            class="game__header__fns__item"
+            onClick={() => {
+              setMenuOpen(false);
+              handleCaptureCover();
+            }}
+            disabled={bootPhase !== "running"}
+          >
+            <span>🖼️</span>
+            <span>현재 화면을 커버로 저장 (cover.png)</span>
+          </button>
+
+          <button
+            type="button"
+            class="game__header__fns__item"
+            onClick={() => {
+              setPixelated((p) => !p);
+              setMenuOpen(false);
+            }}
+          >
+            <span>🖥️</span>
+            <span>화면 보간: {pixelated ? "픽셀 선명(Nearest)" : "부드럽게(Smooth)"}</span>
+          </button>
+
+          <div class="px-4 py-1.5 space-y-1">
+            <div class="flex items-center justify-between text-[11px] text-gray-300">
+              <span>🖱️ 마우스 감도</span>
+              <span class="font-mono text-sky-300">{Math.round(mouseSensitivity * 100)}%</span>
+            </div>
+            <div class="grid grid-cols-5 gap-1">
+              {MOUSE_SENS_PRESETS.map((val) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() => handleChangeMouseSensitivity(val)}
+                  class={`py-1 text-[10px] font-mono rounded border transition-colors ${
+                    Math.abs(mouseSensitivity - val) < 0.01
+                      ? "bg-sky-500 text-gray-950 font-bold border-sky-400"
+                      : "bg-gray-900 hover:bg-gray-700 text-gray-300 border-gray-700"
+                  }`}
+                >
+                  {Math.round(val * 100)}%
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div class="my-1 border-t border-gray-700/70" />
+          <div class="px-4 py-1 text-[10px] font-mono uppercase text-gray-500">특수 키 전송</div>
+
+          <div class="grid grid-cols-2 gap-1 px-3 py-1">
+            <button
+              type="button"
+              class="px-2 py-1 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              onClick={() => handleSendCombo("Win 키", ["MetaLeft"])}
+            >
+              ⊞ Win
+            </button>
+            <button
+              type="button"
+              class="px-2 py-1 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              onClick={() => handleSendCombo("Alt+Tab", ["AltLeft", "Tab"])}
+            >
+              Alt+Tab
+            </button>
+            <button
+              type="button"
+              class="px-2 py-1 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              onClick={() => handleSendCombo("Alt+Enter", ["AltLeft", "Enter"])}
+            >
+              Alt+Enter
+            </button>
+            <button
+              type="button"
+              class="px-2 py-1 text-[11px] font-mono rounded bg-gray-900 hover:bg-gray-700 text-gray-200 border border-gray-700"
+              onClick={() => handleSendCombo("Alt+F4", ["AltLeft", "F4"])}
+            >
+              Alt+F4
+            </button>
+            <button
+              type="button"
+              class="col-span-2 px-2 py-1 text-[11px] font-mono rounded bg-red-950/60 hover:bg-red-900/60 text-red-200 border border-red-800/50"
+              onClick={() => handleSendCombo("Ctrl+Alt+Del", ["ControlLeft", "AltLeft", "Delete"])}
+            >
+              Ctrl + Alt + Del
+            </button>
+          </div>
+
+          <div class="my-1 border-t border-gray-700/70" />
+
+          <button
+            type="button"
+            class="game__header__fns__item text-amber-300"
+            onClick={handleRestartVm}
+          >
+            <span>🔌</span>
+            <span>가상 머신 재부팅</span>
+          </button>
+
+          <button
+            type="button"
+            class="game__header__fns__item text-red-400"
+            onClick={() => {
+              setMenuOpen(false);
+              handleSafeExit();
+            }}
+          >
+            <span>🚪</span>
+            <span>런처로 돌아가기</span>
+          </button>
+        </div>
+      </header>
+
+      {/* Main VM Display Area */}
+      <main
+        ref={screenWrapRef}
+        class="game__screen"
+        onClick={() => {
+          if (menuOpen) setMenuOpen(false);
+        }}
+      >
+        {/* v86 Screen Container (must have 1 text <div> and 1 <canvas>) */}
+        <div
+          ref={screenContainerRef}
+          class={`v86-screen-container ${pixelated ? "v86-screen-container--pixelated" : ""}`}
+          onClick={() => {
+            if (bootPhase === "running" && !isPointerLocked) {
+              // Click activates AudioContext and locks mouse so host/guest cursors stay in sync
+              const emu: any = emulatorRef.current;
+              if (!isMuted) {
+                emu?.speaker_adapter?.audio_context?.resume?.().catch?.(() => {});
+                virtualCdAudioRef.current?.unlock();
+              }
+              try {
+                emu?.lock_mouse?.();
+              } catch {
+                // ignore pointer lock rejection
+              }
+            }
+          }}
+        >
+          <div class="v86-text-layer" />
+          <canvas class="v86-canvas-layer" />
+        </div>
+
+        {/* Dismissible Mount Hint Pill */}
+        {bootPhase === "running" && showHintBanner && game && (
+          <div class="absolute top-3 right-3 z-20 max-w-sm px-3 py-2 rounded-lg bg-gray-900/90 border border-sky-500/40 backdrop-blur text-[11px] text-gray-200 shadow-xl flex items-start gap-2.5">
+            <div class="space-y-0.5">
+              <div class="font-bold text-sky-300 flex items-center gap-1.5">
+                <span>💿</span>
+                <span>{game.title} 마운트됨</span>
+              </div>
+              {hasDDrive && (
+                <div class="text-gray-300 font-mono text-[10px]">
+                  부팅 완료 시 자동 실행 · 수동: <span class="text-emerald-300 font-bold">D:\</span>
+                  {game.entry ? game.entry : ""}
+                </div>
+              )}
+              {mountedCdromName && (
+                <div class="text-gray-400 font-mono text-[10px]">
+                  CD-ROM (E:\): {mountedCdromName}
+                </div>
+              )}
+              <div class="text-[10px] text-gray-400 pt-0.5">
+                저장 후 좌측 <span class="text-emerald-300">↑ 동기화</span> 버튼으로 로컬 폴더에 반영하세요.
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowHintBanner(false)}
+              class="text-gray-500 hover:text-gray-200 text-xs px-1"
+              title="안내 닫기"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
+        {/* Loading / Booting Overlay */}
+        {(bootPhase === "preparing" || bootPhase === "booting") && (
+          <div class="absolute inset-0 z-20 flex flex-col items-center justify-center bg-gray-950/92 backdrop-blur-sm p-6 text-center">
+            <div class="w-12 h-12 rounded-xl bg-sky-500/15 border border-sky-500/40 flex items-center justify-center mb-4 animate-pulse">
+              <span class="font-mono font-black text-sky-400 text-sm">x86</span>
+            </div>
+            <h2 class="text-base font-bold text-gray-100 mb-1">{displayTitle}</h2>
+            <p class="text-xs text-gray-400 font-mono mb-4">{statusMessage}</p>
+            <div class="w-64 h-1.5 bg-gray-800 rounded-full overflow-hidden">
+              <div
+                class="h-full bg-sky-400 transition-all duration-300"
+                style={{ width: `${Math.max(8, progressPct)}%` }}
+              />
+            </div>
+            <p class="text-[11px] text-gray-500 mt-4 max-w-md">
+              Windows 부팅 완료 후 좌측 <span class="text-sky-400 font-semibold">⚡ 스냅샷 저장</span>을 해두면 다음부터 1초 만에 바로 실행됩니다.
+            </p>
+          </div>
+        )}
+
+        {/* Error Overlay */}
+        {bootPhase === "error" && (
+          <div class="absolute inset-0 z-20 flex flex-col items-center justify-center bg-gray-950/95 p-6 text-center">
+            <div class="max-w-md w-full p-5 rounded-xl border border-red-800/60 bg-red-950/30 space-y-3">
+              <div class="text-2xl">⚠️</div>
+              <h2 class="text-sm font-bold text-red-300">가상 머신을 시작하지 못했습니다</h2>
+              <p class="text-xs text-red-200/80 leading-relaxed whitespace-pre-wrap">
+                {errorMessage}
+              </p>
+              <button
+                type="button"
+                onClick={onExit}
+                class="mt-2 px-4 py-2 rounded-lg bg-gray-800 hover:bg-gray-700 text-white text-xs font-semibold"
+              >
+                런처로 돌아가기
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Toast Notification */}
+        <div class={`toast ${toast.active ? "toast--active" : ""}`}>{toast.text}</div>
+      </main>
+    </div>
+  );
+}
