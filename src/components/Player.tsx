@@ -278,6 +278,34 @@ function isCanvasShowingWin98Desktop(canvas: HTMLCanvasElement | null): boolean 
   }
 }
 
+/**
+ * True when >=92% of sampled canvas pixels are near-black (e.g. Win98 pre-desktop hourglass screen).
+ */
+function isCanvasMostlyBlack(canvas: HTMLCanvasElement | null): boolean {
+  if (!canvas || canvas.width < 320 || canvas.height < 200) return true;
+  try {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return true;
+    const w = canvas.width;
+    const h = canvas.height;
+    const data = ctx.getImageData(0, 0, w, h).data;
+    let total = 0;
+    let black = 0;
+    for (let r = 0; r < 16; r++) {
+      const y = Math.min(h - 1, Math.floor(((r + 0.5) / 16) * h));
+      for (let c = 0; c < 16; c++) {
+        const x = Math.min(w - 1, Math.floor(((c + 0.5) / 16) * w));
+        const idx = (y * w + x) * 4;
+        total++;
+        if (data[idx] <= 8 && data[idx + 1] <= 8 && data[idx + 2] <= 8) black++;
+      }
+    }
+    return total > 0 && black / total >= 0.92;
+  } catch {
+    return true;
+  }
+}
+
 export interface PlayerProps {
   session: LaunchSession;
   onExit: () => void;
@@ -1593,7 +1621,8 @@ export function Player({ session, onExit }: PlayerProps) {
     };
   }, [game, bootPhase, getLiveHdbBuffer]);
 
-  // Fallback game-exit detector for existing snapshots (detects return to bare Win98 teal desktop)
+  // Fallback game-exit detector for existing snapshots (detects return to bare Win98 teal/checker desktop).
+  // Must NOT arm during DOS/Win98 cold boot (320x400 splash, 640x480 black hourglass, or initial startup desktop).
   useEffect(() => {
     if (!game || bootPhase !== "running") return;
     let nonDesktopPolls = 0;
@@ -1604,12 +1633,13 @@ export function Player({ session, onExit }: PlayerProps) {
       if (autoExitCancelledRef.current || autoExitStartedRef.current || isPausedRef.current) return;
       const canvas = screenContainerRef.current?.querySelector("canvas") as HTMLCanvasElement | null;
       if (!canvas) return;
-      const showingDesktop = isCanvasShowingWin98Desktop(canvas);
+      const inWindowsGui = canvas.width >= 640 && canvas.height >= 480;
+      const showingDesktop = inWindowsGui && isCanvasShowingWin98Desktop(canvas);
       if (!hasSeenGame) {
-        if (!showingDesktop) {
+        if (inWindowsGui && !showingDesktop && !isCanvasMostlyBlack(canvas)) {
           nonDesktopPolls++;
-          // Require at least 3 seconds (6 polls) of non-desktop game frames before arming exit detector
-          if (nonDesktopPolls >= 6) {
+          // Require at least 5 seconds (10 polls) of active graphical game frames at >=640x480
+          if (nonDesktopPolls >= 10) {
             hasSeenGame = true;
           }
         } else {
