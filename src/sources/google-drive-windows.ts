@@ -865,6 +865,47 @@ export async function readDriveGameFolderFiles(
     }));
 }
 
+interface DriveSyncMeta {
+  lastSaveSyncAt?: number;
+  lastSnapshotAt?: number;
+  files?: string[];
+}
+
+const DRIVE_SYNC_META_NAME = "sync-meta.json";
+
+async function writeDriveSyncMeta(folderId: string, patch: DriveSyncMeta): Promise<void> {
+  try {
+    const stateDir = await findOrCreateDriveFolder(".state", folderId);
+    const children = await listDriveChildren(stateDir.id);
+    const existing = children.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_SYNC_META_NAME,
+    );
+    let merged: DriveSyncMeta = { ...patch };
+    if (existing && patch.lastSaveSyncAt && !patch.lastSnapshotAt) {
+      try {
+        const prevBytes = await downloadDriveFileBytes(existing.id);
+        const prev = JSON.parse(new TextDecoder("utf-8").decode(prevBytes)) as DriveSyncMeta;
+        const combinedFiles = Array.from(new Set([...(prev.files || []), ...(patch.files || [])])).slice(-12);
+        merged = {
+          lastSnapshotAt: prev.lastSnapshotAt,
+          lastSaveSyncAt: patch.lastSaveSyncAt,
+          files: combinedFiles,
+        };
+      } catch {
+        // overwrite malformed meta
+      }
+    }
+    const payload = new TextEncoder().encode(JSON.stringify(merged));
+    if (existing) {
+      await updateDriveFileBytes(existing.id, payload, "application/json");
+    } else {
+      await uploadNewDriveFile(stateDir.id, DRIVE_SYNC_META_NAME, payload, "application/json");
+    }
+  } catch (err) {
+    console.warn("[Drive] Failed to update sync-meta.json:", err);
+  }
+}
+
 export async function writeDriveGameFile(
   game: WindowsGameConfig,
   relPath: string,
@@ -913,6 +954,14 @@ export async function writeDriveGameFile(
     bytes,
   });
 
+  if (fileName.toLowerCase() !== "cover.png") {
+    const syncTs = updated.modifiedTime ? Date.parse(updated.modifiedTime) : Date.now();
+    await writeDriveSyncMeta(folderId, {
+      lastSaveSyncAt: Number.isFinite(syncTs) ? syncTs : Date.now(),
+      files: [actualRelPath],
+    });
+  }
+
   return { ok: true, relPath: actualRelPath };
 }
 
@@ -926,6 +975,60 @@ export async function resetDriveGameFiles(game: WindowsGameConfig): Promise<void
   for (const item of backups) {
     const bytes = await downloadDriveFileBytes(item.file.id);
     await writeDriveGameFile(game, item.relPath, bytes);
+  }
+}
+
+export async function checkDriveGameSnapshotFreshness(
+  game: WindowsGameConfig,
+): Promise<{ isStale: boolean; newerFiles: string[] }> {
+  try {
+    await ensureValidAccessToken(15 * 60_000);
+    const folderId = await resolveDriveGameFolderId(game);
+    const stateDir = await findDriveFolderByName(".state", folderId);
+    if (!stateDir) {
+      return { isStale: true, newerFiles: [] };
+    }
+
+    const stateChildren = await listDriveChildren(stateDir.id);
+    const snapFile = stateChildren.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === "quick.v86state",
+    );
+    if (!snapFile) {
+      return { isStale: true, newerFiles: [] };
+    }
+
+    // Refresh live snapshot metadata on game object so Device B always gets Device A's latest snapshot
+    game.hasSnapshot = true;
+    game.snapshotDriveFileId = snapFile.id;
+    game.snapshotMd5 = snapFile.md5Checksum;
+    game.snapshotModifiedTime = snapFile.modifiedTime;
+    game.snapshotSize = Number(snapFile.size) || game.snapshotSize;
+
+    const syncMetaFile = stateChildren.find(
+      (f) => f.mimeType !== DRIVE_FOLDER_MIME && f.name.toLowerCase() === DRIVE_SYNC_META_NAME,
+    );
+    if (!syncMetaFile) {
+      // No saves synced since upload -> snapshot is fresh and ready for instant boot!
+      return { isStale: false, newerFiles: [] };
+    }
+
+    const snapMs = snapFile.modifiedTime ? Date.parse(snapFile.modifiedTime) : 0;
+    const metaBytes = await downloadDriveFileBytes(syncMetaFile.id);
+    const meta = JSON.parse(new TextDecoder("utf-8").decode(metaBytes)) as DriveSyncMeta;
+    const lastSaveAt = Number(meta.lastSaveSyncAt) || 0;
+    const lastSnapAt = Math.max(Number(meta.lastSnapshotAt) || 0, Number.isFinite(snapMs) ? snapMs : 0);
+
+    if (lastSaveAt > 0 && lastSaveAt > lastSnapAt + 1000) {
+      return {
+        isStale: true,
+        newerFiles: Array.isArray(meta.files) ? meta.files : [],
+      };
+    }
+
+    return { isStale: false, newerFiles: [] };
+  } catch (err) {
+    console.warn("[Drive] Snapshot freshness check failed:", err);
+    return { isStale: false, newerFiles: [] };
   }
 }
 
@@ -984,6 +1087,25 @@ export async function saveDriveGameSnapshot(
   game.snapshotMd5 = meta.md5Checksum;
   game.snapshotModifiedTime = meta.modifiedTime;
   game.snapshotSize = bytes.byteLength;
+
+  if (cachedDriveSession) {
+    const cachedGame = cachedDriveSession.games.find((g) => g.id === game.id);
+    if (cachedGame) {
+      cachedGame.hasSnapshot = true;
+      cachedGame.snapshotDriveFileId = meta.id;
+      cachedGame.snapshotMd5 = meta.md5Checksum;
+      cachedGame.snapshotModifiedTime = meta.modifiedTime;
+      cachedGame.snapshotSize = bytes.byteLength;
+    }
+    persistDriveCatalog(cachedDriveSession);
+  }
+
+  const snapTs = meta.modifiedTime ? Date.parse(meta.modifiedTime) : Date.now();
+  await writeDriveSyncMeta(folderId, {
+    lastSnapshotAt: Number.isFinite(snapTs) ? snapTs : Date.now(),
+    lastSaveSyncAt: 0,
+    files: [],
+  });
 
   await putCachedDriveFile({
     scopeId: `snap:game:${game.id}`,

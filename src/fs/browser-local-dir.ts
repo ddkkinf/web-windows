@@ -687,6 +687,47 @@ export async function loadBrowserGameSnapshot(gameId: string): Promise<ArrayBuff
   return f.arrayBuffer();
 }
 
+export async function checkBrowserGameSnapshotFreshness(
+  gameId: string,
+): Promise<{ isStale: boolean; newerFiles: string[] }> {
+  try {
+    const dirHandle = gameDirHandles.get(gameId);
+    if (!dirHandle) return { isStale: false, newerFiles: [] };
+    const stateDir = await dirHandle.getDirectoryHandle(".state", { create: false });
+    const snapHandle = await stateDir.getFileHandle("quick.v86state", { create: false });
+    const snapFile: File = await snapHandle.getFile();
+    const snapMtime = snapFile.lastModified;
+
+    const allFiles = await collectDirHandleFiles(dirHandle);
+    const newerFiles: string[] = [];
+    for (const item of allFiles) {
+      const lower = item.relPath.toLowerCase();
+      if (
+        lower === "game.json" ||
+        lower === "autorun.bat" ||
+        lower === "cover.png" ||
+        lower === "cover.jpg" ||
+        lower === "cover.jpeg" ||
+        lower === "cover.webp" ||
+        lower === "thumbnail.png" ||
+        lower.endsWith(".iso")
+      ) {
+        continue;
+      }
+      const f: File = await item.fileHandle.getFile();
+      if ((lower.endsWith(".img") || lower.endsWith(".vhd")) && f.size > 4 * 1024 * 1024) {
+        continue;
+      }
+      if (f.lastModified > snapMtime + 2000) {
+        newerFiles.push(item.relPath);
+      }
+    }
+    return { isStale: newerFiles.length > 0, newerFiles };
+  } catch {
+    return { isStale: false, newerFiles: [] };
+  }
+}
+
 export async function saveBrowserOsSnapshot(
   osFileName: string,
   stateBuffer: ArrayBuffer,

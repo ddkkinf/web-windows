@@ -55,6 +55,7 @@ function inspectV86StateHeader(stateBuf: ArrayBuffer): {
 
 import {
   LaunchSession,
+  checkLocalGameSnapshotFreshness,
   fetchLocalGameBundle,
   formatBytes,
   loadLocalGameSnapshot,
@@ -65,6 +66,7 @@ import {
   uploadLocalWindowsFile,
 } from "../config/catalog";
 import {
+  checkBrowserGameSnapshotFreshness,
   getBrowserGameCdromFile,
   getBrowserGameDirHandle,
   getBrowserGameStandaloneDiskFile,
@@ -78,10 +80,12 @@ import {
   writeBrowserGameFile,
 } from "../fs/browser-local-dir";
 import {
+  Fat16FileSignature,
   VirtualFileEntry,
+  buildFat16BaselineFromBuffer,
+  buildFat16BaselineFromEntries,
   buildFat16DiskImage,
-  diffVirtualFiles,
-  extractFat16DiskImage,
+  diffFat16BufferFast,
 } from "../fs/fat16-image";
 import { loadIdbSnapshot, saveIdbSnapshot } from "../fs/state-storage";
 import {
@@ -99,6 +103,7 @@ import { ensureValidAccessToken } from "../sources/google-drive/auth";
 import {
   DRIVE_ASYNC_DISK_CHUNK_SIZE,
   attachDriveAsyncDiskHooks,
+  checkDriveGameSnapshotFreshness,
   loadDriveGameSnapshot,
   loadDriveOsSnapshot,
   readDriveGameFolderFiles,
@@ -108,6 +113,107 @@ import {
   saveDriveOsSnapshot,
   writeDriveGameFile,
 } from "../sources/google-drive-windows";
+
+const GAME_EXIT_COM1_TOKEN = "__WEBWIN_GAME_EXIT__";
+
+/**
+ * Upgrade an existing AUTORUN.BAT (or generate a new one) so Windows 98 waits for the game
+ * process to finish (`START.EXE /W`) and then signals the host via both `D:\.__EXIT__` and `COM1`.
+ */
+function buildExitAwareAutorunBat(gameEntry?: string, existingBatBytes?: Uint8Array): Uint8Array | null {
+  if (existingBatBytes) {
+    const raw = new TextDecoder("latin1").decode(existingBatBytes);
+    if (raw.includes(GAME_EXIT_COM1_TOKEN) || raw.includes(".__EXIT__")) {
+      return existingBatBytes;
+    }
+    const upgraded = raw.replace(
+      /(START(?:\.EXE)?)\s+(?!\/W\b|\/WAIT\b)/gi,
+      "$1 /W ",
+    );
+    const trimmed = upgraded.replace(/\s+$/, "");
+    const appended = `${trimmed}\r\necho 1 > D:\\.__EXIT__\r\necho ${GAME_EXIT_COM1_TOKEN} > COM1\r\n`;
+    return new TextEncoder().encode(appended);
+  }
+
+  if (!gameEntry) return null;
+  const normEntry = gameEntry.replace(/\\/g, "/").replace(/^\/+/, "");
+  const slashIdx = normEntry.lastIndexOf("/");
+  const subDir = slashIdx > 0 ? normEntry.slice(0, slashIdx).replace(/\//g, "\\") : "";
+  const exeFile = slashIdx > 0 ? normEntry.slice(slashIdx + 1) : normEntry;
+  const batLines = [
+    "@echo off",
+    "D:",
+    subDir ? `cd \\${subDir}` : "cd \\",
+    `C:\\WINDOWS\\COMMAND\\START.EXE /W ${exeFile}`,
+    "echo 1 > D:\\.__EXIT__",
+    `echo ${GAME_EXIT_COM1_TOKEN} > COM1`,
+    "",
+  ];
+  return new TextEncoder().encode(batLines.join("\r\n"));
+}
+
+/**
+ * Detect whether the VGA canvas is showing the bare Windows 98 desktop, which indicates
+ * the fullscreen/640x480 game window has exited.
+ * Recognizes both:
+ *  1) Classic Windows 98 `1STBOOT.BMP` 1x1 pixel checkerboard of pure (0,0,255) and (0,0,0)
+ *  2) Classic solid Windows 95/98 teal desktop (0,128,128)
+ * Checks both overall screen (>=75%) and the right 70% where no desktop icons sit (>=90%),
+ * eliminating false positives on ocean/water game maps or black loading screens.
+ */
+function isCanvasShowingWin98Desktop(canvas: HTMLCanvasElement | null): boolean {
+  if (!canvas || canvas.width < 320 || canvas.height < 200) return false;
+  try {
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return false;
+    const w = canvas.width;
+    const h = canvas.height;
+    const cols = 32;
+    const rows = 24;
+    const data = ctx.getImageData(0, 0, w, h).data;
+    let totalSamples = 0;
+    let totalTeal = 0;
+    let totalChecker = 0;
+    let rightSamples = 0;
+    let rightTeal = 0;
+    let rightChecker = 0;
+
+    const isPureBlack = (i: number) => data[i] <= 6 && data[i + 1] <= 6 && data[i + 2] <= 6;
+    const isPureBlue = (i: number) => data[i] <= 6 && data[i + 1] <= 6 && data[i + 2] >= 245;
+
+    for (let r = 0; r < rows; r++) {
+      const y = Math.min(h - 1, Math.floor(((r + 0.5) / rows) * h));
+      for (let c = 0; c < cols; c++) {
+        const x = Math.min(w - 2, Math.floor(((c + 0.5) / cols) * w));
+        const idx = (y * w + x) * 4;
+        const nextIdx = idx + 4;
+        const rv = data[idx];
+        const gv = data[idx + 1];
+        const bv = data[idx + 2];
+        const isTeal = rv <= 6 && Math.abs(gv - 128) <= 8 && Math.abs(bv - 128) <= 8;
+        const isChecker =
+          (isPureBlack(idx) && isPureBlue(nextIdx)) || (isPureBlue(idx) && isPureBlack(nextIdx));
+
+        totalSamples++;
+        if (isTeal) totalTeal++;
+        if (isChecker) totalChecker++;
+        if (x >= w * 0.3) {
+          rightSamples++;
+          if (isTeal) rightTeal++;
+          if (isChecker) rightChecker++;
+        }
+      }
+    }
+
+    if (totalSamples === 0 || rightSamples === 0) return false;
+    const matchedTeal = totalTeal / totalSamples >= 0.78 && rightTeal / rightSamples >= 0.92;
+    const matchedChecker =
+      totalChecker / totalSamples >= 0.75 && rightChecker / rightSamples >= 0.9;
+    return matchedTeal || matchedChecker;
+  } catch {
+    return false;
+  }
+}
 
 export interface PlayerProps {
   session: LaunchSession;
@@ -126,7 +232,16 @@ export function Player({ session, onExit }: PlayerProps) {
   const virtualCdAudioRef = useRef<VirtualCdAudioController | null>(null);
   const virtualCdIsoRef = useRef<ArrayBuffer | null>(null);
   const driveDiskCleanupRef = useRef<(() => void) | null>(null);
-  const initialFilesRef = useRef<Map<string, Uint8Array>>(new Map());
+  const baselineFilesRef = useRef<Map<string, Fat16FileSignature>>(new Map());
+  const baselineReadyRef = useRef<boolean>(false);
+  const hasDDriveRef = useRef<boolean>(false);
+  const syncInFlightRef = useRef<Promise<number> | null>(null);
+  const autoSyncTimerRef = useRef<number | null>(null);
+  const lastIdeWriteAtRef = useRef<number>(0);
+  const autoExitCancelledRef = useRef<boolean>(false);
+  const autoExitStartedRef = useRef<boolean>(false);
+  const autoExitTimerRef = useRef<number | null>(null);
+  const isPausedRef = useRef<boolean>(false);
   const toastTimerRef = useRef<number | null>(null);
   const diskLedTimerRef = useRef<number | null>(null);
 
@@ -134,6 +249,7 @@ export function Player({ session, onExit }: PlayerProps) {
   const [statusMessage, setStatusMessage] = useState<string>("가상 머신 초기화 준비 중...");
   const [progressPct, setProgressPct] = useState<number>(0);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [autoExitBanner, setAutoExitBanner] = useState<string | null>(null);
 
   const [menuOpen, setMenuOpen] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(false);
@@ -299,6 +415,11 @@ export function Player({ session, onExit }: PlayerProps) {
     };
   }, []);
 
+  const syncSavesRef = useRef<
+    (opts?: { silentIfNoChange?: boolean; isAuto?: boolean }) => Promise<number>
+  >(async () => 0);
+  const beginAutoExitRef = useRef<(reason: "process" | "desktop" | "shutdown") => void>(() => {});
+
   // Main v86 Boot Effect
   useEffect(() => {
     let cancelled = false;
@@ -427,13 +548,39 @@ export function Player({ session, onExit }: PlayerProps) {
         if (cancelled) return;
         setProgressPct(25);
 
-        // 2. Fast-path: When restoring a game snapshot, load stateBuf first so we can skip
-        // downloading the entire game folder bundle and packing FAT16 on the main thread
-        // (v86 restore_state replaces hdb's SyncBuffer with the exact saved D: drive buffer).
+        // 2. Fast-path: When restoring a game snapshot, first verify that no newer save files exist
+        // in Local Folder / Google Drive than quick.v86state. If newer saves exist, skip the stale
+        // snapshot and boot cleanly with fresh D: so synced saves are ALWAYS loaded (no stale VCACHE).
         let restoredGameSnapshot = false;
         let snapshotHasHdb = false;
+        let shouldRestoreSnapshot = restoreSnapshot;
+        let freshSaveReasonNames: string[] = [];
 
-        if (restoreSnapshot) {
+        if (shouldRestoreSnapshot && snapshotKind === "game" && game && game.hasFolderFiles) {
+          setStatusMessage("💾 최신 세이브 파일 확인 중...");
+          setProgressPct(30);
+          let freshness: { isStale: boolean; newerFiles: string[] } = { isStale: false, newerFiles: [] };
+          if (game.sourceType === "local-dir") {
+            freshness = await checkLocalGameSnapshotFreshness(game.id);
+          } else if (game.sourceType === "browser-dir") {
+            freshness = await checkBrowserGameSnapshotFreshness(game.id);
+          } else if (game.sourceType === "google-drive") {
+            freshness = await checkDriveGameSnapshotFreshness(game);
+          }
+          if (cancelled) return;
+          if (freshness.isStale) {
+            shouldRestoreSnapshot = false;
+            freshSaveReasonNames = freshness.newerFiles;
+            const preview = freshness.newerFiles.slice(0, 2).join(", ");
+            setStatusMessage(
+              preview
+                ? `💾 최신 세이브(${preview})를 반영해 게임을 시작하는 중...`
+                : "💾 최신 게임 파일을 반영해 게임을 시작하는 중...",
+            );
+          }
+        }
+
+        if (shouldRestoreSnapshot) {
           setStatusMessage("⚡ 저장된 VM 스냅샷 불러오는 중...");
           setProgressPct(45);
           try {
@@ -490,6 +637,7 @@ export function Player({ session, onExit }: PlayerProps) {
                 const placeholder = new ArrayBuffer(512);
                 hdbBufferRef.current = placeholder;
                 options.hdb = { buffer: placeholder };
+                hasDDriveRef.current = true;
                 setHasDDrive(true);
                 restoredGameSnapshot = true;
                 snapshotHasHdb = true;
@@ -505,7 +653,12 @@ export function Player({ session, onExit }: PlayerProps) {
 
         // 3. Pack local game folder into writable FAT16 D: (hdb) when not restored from snapshot
         if (!restoredGameSnapshot && game && game.bootMode === "os-plus-hdb" && game.hasFolderFiles) {
-          setStatusMessage(`게임 폴더를 D: 가상 하드디스크로 패킹하는 중...`);
+          if (freshSaveReasonNames.length > 0) {
+            const preview = freshSaveReasonNames.slice(0, 2).join(", ");
+            setStatusMessage(`💾 최신 세이브(${preview}) 적용 중...`);
+          } else {
+            setStatusMessage(`게임 폴더를 D: 가상 하드디스크로 패킹하는 중...`);
+          }
           let entries: VirtualFileEntry[] = [];
           if (game.sourceType === "browser-dir") {
             entries = await readBrowserGameFolderFiles(game.id, (loaded, total) => {
@@ -533,36 +686,34 @@ export function Player({ session, onExit }: PlayerProps) {
           if (cancelled) return;
 
           if (entries.length > 0) {
-            const initialMap = new Map<string, Uint8Array>();
-            for (const entry of entries) {
-              initialMap.set(entry.relPath, new Uint8Array(entry.data));
-            }
-            initialFilesRef.current = initialMap;
-
+            const existingAutorunIdx = entries.findIndex(
+              (e) => e.relPath.toUpperCase() === "AUTORUN.BAT",
+            );
             const diskEntries: VirtualFileEntry[] = [...entries];
-            if (game.entry && !entries.some((e) => e.relPath.toUpperCase() === "AUTORUN.BAT")) {
-              const normEntry = game.entry.replace(/\\/g, "/").replace(/^\/+/, "");
-              const slashIdx = normEntry.lastIndexOf("/");
-              const subDir = slashIdx > 0 ? normEntry.slice(0, slashIdx).replace(/\//g, "\\") : "";
-              const exeFile = slashIdx > 0 ? normEntry.slice(slashIdx + 1) : normEntry;
-              const batLines = [
-                "@echo off",
-                "D:",
-                subDir ? `cd \\${subDir}` : "cd \\",
-                `C:\\WINDOWS\\COMMAND\\START.EXE ${exeFile}`,
-                "",
-              ];
-              const batBytes = new TextEncoder().encode(batLines.join("\r\n"));
-              diskEntries.push({ relPath: "AUTORUN.BAT", data: batBytes });
-              initialMap.set("AUTORUN.BAT", new Uint8Array(batBytes));
+            const exitAwareBat = buildExitAwareAutorunBat(
+              game.entry,
+              existingAutorunIdx >= 0 ? entries[existingAutorunIdx].data : undefined,
+            );
+            if (exitAwareBat) {
+              if (existingAutorunIdx >= 0) {
+                diskEntries[existingAutorunIdx] = {
+                  relPath: entries[existingAutorunIdx].relPath,
+                  data: exitAwareBat,
+                };
+              } else {
+                diskEntries.push({ relPath: "AUTORUN.BAT", data: exitAwareBat });
+              }
             }
 
             const hdbBuffer = buildFat16DiskImage(diskEntries, {
               volumeLabel: game.id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 11) || "WINGAME",
               extraFreeBytes: 8 * 1024 * 1024,
             });
+            baselineFilesRef.current = buildFat16BaselineFromEntries(entries, hdbBuffer);
+            baselineReadyRef.current = true;
             hdbBufferRef.current = hdbBuffer;
             options.hdb = { buffer: hdbBuffer };
+            hasDDriveRef.current = true;
             setHasDDrive(true);
           }
         }
@@ -715,20 +866,54 @@ export function Player({ session, onExit }: PlayerProps) {
             emuAny?.bus?.send?.("dac-tell-sampling-rate", sb16.sampling_rate);
           }
 
+          // Assert COM1 modem control lines high so `echo ... > COM1` in AUTORUN.BAT never blocks
+          emuAny?.bus?.send?.("serial0-carrier-detect-input", true);
+          emuAny?.bus?.send?.("serial0-data-set-ready-input", true);
+          emuAny?.bus?.send?.("serial0-clear-to-send-input", true);
+
           if (snapshotHasHdb) {
-            // Capture baseline D: file list lazily after startup so save-sync diff works with 0ms startup delay
-            window.setTimeout(() => {
-              if (cancelled) return;
-              const liveBuf = getLiveHdbBuffer();
-              if (liveBuf && liveBuf.byteLength > 512) {
-                try {
-                  initialFilesRef.current = extractFat16DiskImage(liveBuf);
-                } catch {
-                  // ignore baseline extract error
-                }
+            // Capture fast zero-copy baseline signature immediately after restore_state
+            const liveBuf = getLiveHdbBuffer();
+            if (liveBuf && liveBuf.byteLength > 512) {
+              try {
+                baselineFilesRef.current = buildFat16BaselineFromBuffer(liveBuf);
+                baselineReadyRef.current = true;
+              } catch {
+                // ignore baseline extract error
               }
-            }, 1500);
+            }
           }
+
+          if (freshSaveReasonNames.length > 0) {
+            const preview = freshSaveReasonNames.slice(0, 2).join(", ");
+            showToast(`💾 최신 세이브(${preview})를 반영해 시작했습니다`, 3200);
+          }
+        });
+
+        // Listen for deterministic COM1 game exit signal from AUTORUN.BAT (`START /W ...`)
+        let serialLineBuf = "";
+        instance.add_listener("serial0-output-byte", (byte: number) => {
+          if (cancelled || !game) return;
+          if (byte === 10 || byte === 13) {
+            if (serialLineBuf.includes(GAME_EXIT_COM1_TOKEN)) {
+              beginAutoExitRef.current("process");
+            }
+            serialLineBuf = "";
+          } else if (byte >= 32 && byte <= 126) {
+            serialLineBuf += String.fromCharCode(byte);
+            if (serialLineBuf.length > 128) {
+              serialLineBuf = serialLineBuf.slice(-64);
+            }
+            if (serialLineBuf.includes(GAME_EXIT_COM1_TOKEN)) {
+              serialLineBuf = "";
+              beginAutoExitRef.current("process");
+            }
+          }
+        });
+
+        instance.add_listener("emulator-stopped", () => {
+          if (cancelled || isPausedRef.current || !game) return;
+          beginAutoExitRef.current("shutdown");
         });
 
         instance.add_listener("screen-set-size", ([w, h]) => {
@@ -740,11 +925,22 @@ export function Player({ session, onExit }: PlayerProps) {
           }
         });
 
-        instance.add_listener("ide-write-end", () => {
+        instance.add_listener("ide-write-end", (info: any) => {
           if (cancelled) return;
           setDiskActive(true);
           if (diskLedTimerRef.current) window.clearTimeout(diskLedTimerRef.current);
           diskLedTimerRef.current = window.setTimeout(() => setDiskActive(false), 400);
+
+          const channelNr = Array.isArray(info) ? info[0] : 0;
+          if (channelNr === 0 && hasDDriveRef.current && baselineReadyRef.current && game) {
+            lastIdeWriteAtRef.current = Date.now();
+            // Schedule debounced auto-sync after Windows 98 finishes flushing D: sectors
+            if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+            autoSyncTimerRef.current = window.setTimeout(() => {
+              if (cancelled) return;
+              void syncSavesRef.current({ silentIfNoChange: true, isAuto: true });
+            }, 2200);
+          }
         });
       } catch (err) {
         if (!cancelled) {
@@ -760,6 +956,8 @@ export function Player({ session, onExit }: PlayerProps) {
       cancelled = true;
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (diskLedTimerRef.current) window.clearTimeout(diskLedTimerRef.current);
+      if (autoSyncTimerRef.current) window.clearTimeout(autoSyncTimerRef.current);
+      if (autoExitTimerRef.current) window.clearTimeout(autoExitTimerRef.current);
       if (virtualCdAudioRef.current) {
         virtualCdAudioRef.current.destroy();
         virtualCdAudioRef.current = null;
@@ -779,91 +977,245 @@ export function Player({ session, onExit }: PlayerProps) {
       }
       emulatorRef.current = null;
       hdbBufferRef.current = null;
+      hasDDriveRef.current = false;
+      baselineReadyRef.current = false;
     };
   }, [game, osImage, ramMb, vgaRamMb, restoreSnapshot, snapshotKind]);
 
   /**
-   * Extract changed/created files from FAT16 D: drive and write them back to local folder
+   * Extract changed/created files from FAT16 D: drive (fast zero-copy diff) and sync them to
+   * Google Drive / Local Folder. Serialized via syncInFlightRef so auto-sync & exit sync never race.
    */
-  const handleSyncSaves = useCallback(
-    async (silentIfNoChange = false): Promise<number> => {
-      if (!game || !hasDDrive) {
+  const syncSavesInternal = useCallback(
+    async (opts?: { silentIfNoChange?: boolean; isAuto?: boolean }): Promise<number> => {
+      const silentIfNoChange = opts?.silentIfNoChange ?? false;
+      const isAuto = opts?.isAuto ?? false;
+
+      if (!game || !hasDDriveRef.current || !baselineReadyRef.current) {
         if (!silentIfNoChange) showToast("동기화할 D: 드라이브 게임 폴더가 없습니다.");
         return 0;
       }
 
-      const hdbBuf = getLiveHdbBuffer();
-      if (!hdbBuf) {
-        if (!silentIfNoChange) showToast("D: 드라이브 버퍼를 읽을 수 없습니다.");
-        return 0;
+      if (syncInFlightRef.current) {
+        await syncInFlightRef.current;
       }
 
-      setIsBusyAction(true);
-      try {
-        const currentFiles = extractFat16DiskImage(hdbBuf);
-        const changed = diffVirtualFiles(initialFilesRef.current, currentFiles).filter(
-          (item) => item.relPath.toUpperCase() !== "AUTORUN.BAT",
-        );
-
-        if (changed.length === 0) {
-          if (!silentIfNoChange) {
-            showToast("변경된 세이브 파일이 없습니다.");
-          }
+      const run = (async (): Promise<number> => {
+        const hdbBuf = getLiveHdbBuffer();
+        if (!hdbBuf || hdbBuf.byteLength <= 512) {
+          if (!silentIfNoChange) showToast("D: 드라이브 버퍼를 읽을 수 없습니다.");
           return 0;
         }
 
-        const canWriteLocalServer = game.sourceType === "local-dir";
-        const canWriteBrowserDir =
-          game.sourceType === "browser-dir" && Boolean(getBrowserGameDirHandle(game.id));
-        const canWriteGoogleDrive = game.sourceType === "google-drive";
+        if (!isAuto) setIsBusyAction(true);
+        try {
+          const { changed, hasExitSentinel } = diffFat16BufferFast(hdbBuf, baselineFilesRef.current);
 
-        if (!canWriteLocalServer && !canWriteBrowserDir && !canWriteGoogleDrive) {
-          // Fallback: download modified files individually
+          if (changed.length === 0) {
+            if (hasExitSentinel) {
+              beginAutoExitRef.current("process");
+            }
+            if (!silentIfNoChange) {
+              showToast("변경된 세이브 파일이 없습니다.");
+            }
+            return 0;
+          }
+
+          const canWriteLocalServer = game.sourceType === "local-dir";
+          const canWriteBrowserDir =
+            game.sourceType === "browser-dir" && Boolean(getBrowserGameDirHandle(game.id));
+          const canWriteGoogleDrive = game.sourceType === "google-drive";
+
+          if (!canWriteLocalServer && !canWriteBrowserDir && !canWriteGoogleDrive) {
+            if (isAuto) return 0;
+            for (const item of changed) {
+              const copy = new Uint8Array(item.data.byteLength);
+              copy.set(item.data);
+              saveAs(new Blob([copy]), item.relPath.split("/").pop() || "save.dat");
+            }
+            showToast(`변경된 파일 ${changed.length}개를 다운로드했습니다.`);
+            return changed.length;
+          }
+
           for (const item of changed) {
-            const copy = new Uint8Array(item.data.byteLength);
-            copy.set(item.data);
-            saveAs(new Blob([copy]), item.relPath.split("/").pop() || "save.dat");
+            if (canWriteLocalServer) {
+              await uploadLocalWindowsFile(game.id, item.relPath, item.data);
+            } else if (canWriteGoogleDrive) {
+              await writeDriveGameFile(game, item.relPath, item.data);
+            } else {
+              await writeBrowserGameFile(game.id, item.relPath, item.data);
+            }
+            // Update baseline signature so this exact version isn't uploaded again
+            baselineFilesRef.current.set(item.relPath.toUpperCase(), {
+              origPath: item.relPath,
+              size: item.data.byteLength,
+              hash: item.hash ?? -1,
+              writeTime: item.writeTime,
+              writeDate: item.writeDate,
+              firstCluster: item.firstCluster,
+            });
           }
-          showToast(`변경된 파일 ${changed.length}개를 다운로드했습니다.`);
+
+          const names = changed
+            .slice(0, 3)
+            .map((c) => c.relPath)
+            .join(", ");
+          const suffix = changed.length > 3 ? ` 외 ${changed.length - 3}건` : "";
+          const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
+          const prefix = isAuto ? `${targetLabel} 세이브 자동 동기화` : `${targetLabel} 동기화 완료`;
+          showToast(`${prefix} (${changed.length}개): ${names}${suffix}`, 3200);
+
+          if (hasExitSentinel) {
+            beginAutoExitRef.current("process");
+          }
           return changed.length;
+        } catch (err) {
+          showToast(
+            `세이브 동기화 실패: ${err instanceof Error ? err.message : "알 수 없는 오류"}`,
+            3500,
+          );
+          return 0;
+        } finally {
+          if (!isAuto) setIsBusyAction(false);
         }
+      })();
 
-        for (const item of changed) {
-          if (canWriteLocalServer) {
-            await uploadLocalWindowsFile(game.id, item.relPath, item.data);
-          } else if (canWriteGoogleDrive) {
-            await writeDriveGameFile(game, item.relPath, item.data);
-          } else {
-            await writeBrowserGameFile(game.id, item.relPath, item.data);
-          }
-          // Update baseline snapshot
-          initialFilesRef.current.set(item.relPath, new Uint8Array(item.data));
-        }
-
-        const names = changed
-          .slice(0, 3)
-          .map((c) => c.relPath)
-          .join(", ");
-        const suffix = changed.length > 3 ? ` 외 ${changed.length - 3}건` : "";
-        const targetLabel = canWriteGoogleDrive ? "☁️ Google Drive" : "💾 로컬 폴더";
-        showToast(`${targetLabel} 동기화 완료 (${changed.length}개): ${names}${suffix}`, 3200);
-        return changed.length;
-      } catch (err) {
-        showToast(
-          `세이브 동기화 실패: ${err instanceof Error ? err.message : "알 수 없는 오류"}`,
-          3500,
-        );
-        return 0;
+      syncInFlightRef.current = run;
+      try {
+        return await run;
       } finally {
-        setIsBusyAction(false);
+        if (syncInFlightRef.current === run) {
+          syncInFlightRef.current = null;
+        }
       }
     },
-    [game, hasDDrive, getLiveHdbBuffer, showToast],
+    [game, getLiveHdbBuffer, showToast],
   );
+
+  useEffect(() => {
+    syncSavesRef.current = syncSavesInternal;
+  }, [syncSavesInternal]);
+
+  const handleSyncSaves = useCallback(
+    async (silentIfNoChange = false): Promise<number> => {
+      return syncSavesInternal({ silentIfNoChange, isAuto: false });
+    },
+    [syncSavesInternal],
+  );
+
+  /**
+   * Flush trailing Windows 98 disk writes (waiting briefly if IDE writes just occurred) and sync saves.
+   */
+  const flushAndSyncBeforeExit = useCallback(async () => {
+    if (!game || !hasDDriveRef.current || !baselineReadyRef.current) return;
+    if (autoSyncTimerRef.current) {
+      window.clearTimeout(autoSyncTimerRef.current);
+      autoSyncTimerRef.current = null;
+    }
+    const sinceLastWrite = Date.now() - lastIdeWriteAtRef.current;
+    if (sinceLastWrite < 1200) {
+      await new Promise((r) => window.setTimeout(r, 1200 - sinceLastWrite));
+    }
+    await syncSavesInternal({ silentIfNoChange: true, isAuto: false });
+  }, [game, syncSavesInternal]);
+
+  const cancelAutoExit = useCallback(() => {
+    autoExitCancelledRef.current = true;
+    autoExitStartedRef.current = false;
+    if (autoExitTimerRef.current) {
+      window.clearTimeout(autoExitTimerRef.current);
+      autoExitTimerRef.current = null;
+    }
+    setAutoExitBanner(null);
+    showToast("Windows 데스크톱에 머무릅니다 (좌측 🚪 버튼으로 언제든 돌아갈 수 있습니다)", 2800);
+  }, [showToast]);
+
+  const beginAutoExit = useCallback(
+    (reason: "process" | "desktop" | "shutdown") => {
+      if (autoExitCancelledRef.current || autoExitStartedRef.current) return;
+      autoExitStartedRef.current = true;
+      try {
+        if (document.pointerLockElement) {
+          document.exitPointerLock?.();
+        }
+      } catch {
+        // ignore pointer lock exit errors
+      }
+      const msg =
+        reason === "shutdown"
+          ? "Windows가 종료되었습니다 · 세이브를 저장하고 런처로 돌아갑니다..."
+          : "게임이 종료되었습니다 · 세이브를 저장하고 런처로 돌아갑니다...";
+      setAutoExitBanner(msg);
+
+      const delayMs = reason === "desktop" ? 1800 : 1200;
+      autoExitTimerRef.current = window.setTimeout(async () => {
+        if (autoExitCancelledRef.current) return;
+        await flushAndSyncBeforeExit();
+        if (autoExitCancelledRef.current) return;
+        onExit();
+      }, delayMs);
+    },
+    [flushAndSyncBeforeExit, onExit],
+  );
+
+  useEffect(() => {
+    beginAutoExitRef.current = beginAutoExit;
+  }, [beginAutoExit]);
+
+  // Auto-sync when browser tab becomes hidden (user switches tabs/apps after saving)
+  useEffect(() => {
+    if (!game || bootPhase !== "running") return;
+    const onVisChange = () => {
+      if (document.visibilityState === "hidden" && hasDDriveRef.current && baselineReadyRef.current) {
+        void syncSavesRef.current({ silentIfNoChange: true, isAuto: true });
+      }
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => document.removeEventListener("visibilitychange", onVisChange);
+  }, [game, bootPhase]);
+
+  // Fallback game-exit detector for existing snapshots (detects return to bare Win98 teal desktop)
+  useEffect(() => {
+    if (!game || bootPhase !== "running") return;
+    let nonDesktopPolls = 0;
+    let desktopPolls = 0;
+    let hasSeenGame = false;
+
+    const timer = window.setInterval(() => {
+      if (autoExitCancelledRef.current || autoExitStartedRef.current || isPausedRef.current) return;
+      const canvas = screenContainerRef.current?.querySelector("canvas") as HTMLCanvasElement | null;
+      if (!canvas) return;
+      const showingDesktop = isCanvasShowingWin98Desktop(canvas);
+      if (!hasSeenGame) {
+        if (!showingDesktop) {
+          nonDesktopPolls++;
+          // Require at least 3 seconds (6 polls) of non-desktop game frames before arming exit detector
+          if (nonDesktopPolls >= 6) {
+            hasSeenGame = true;
+          }
+        } else {
+          nonDesktopPolls = 0;
+        }
+        return;
+      }
+
+      if (showingDesktop) {
+        desktopPolls++;
+        if (desktopPolls >= 3) {
+          beginAutoExitRef.current("desktop");
+        }
+      } else {
+        desktopPolls = 0;
+      }
+    }, 500);
+
+    return () => window.clearInterval(timer);
+  }, [game, bootPhase]);
 
   const handleResetSaves = useCallback(async () => {
     if (!game) return;
-    if (!confirm("로컬 폴더의 세이브 파일을 초기 백업 상태로 복원하시겠습니까?")) return;
+    const storageLabel = game.sourceType === "google-drive" ? "Google Drive" : "로컬 폴더";
+    if (!confirm(`${storageLabel}의 세이브 파일을 초기 백업 상태로 복원하시겠습니까?`)) return;
     setIsBusyAction(true);
     try {
       if (game.sourceType === "local-dir") {
@@ -888,6 +1240,10 @@ export function Player({ session, onExit }: PlayerProps) {
     setIsBusyAction(true);
     showToast("⚡ VM 상태 스냅샷 저장 중...", 10000);
     try {
+      // Sync any pending D: saves first so save files stay in sync with the new snapshot
+      if (game && hasDDriveRef.current && baselineReadyRef.current) {
+        await syncSavesInternal({ silentIfNoChange: true, isAuto: true });
+      }
       const stateBuf = await emu.save_state();
       if (game) {
         if (game.sourceType === "local-dir") {
@@ -929,7 +1285,7 @@ export function Player({ session, onExit }: PlayerProps) {
     } finally {
       setIsBusyAction(false);
     }
-  }, [bootPhase, game, osImage, showToast]);
+  }, [bootPhase, game, osImage, showToast, syncSavesInternal]);
 
   const handleLoadSnapshot = useCallback(async () => {
     const emu = emulatorRef.current;
@@ -967,6 +1323,17 @@ export function Player({ session, onExit }: PlayerProps) {
       }
 
       await emu.restore_state(stateBuf);
+      if (hasDDriveRef.current) {
+        const liveBuf = getLiveHdbBuffer();
+        if (liveBuf && liveBuf.byteLength > 512) {
+          try {
+            baselineFilesRef.current = buildFat16BaselineFromBuffer(liveBuf);
+            baselineReadyRef.current = true;
+          } catch {
+            // ignore
+          }
+        }
+      }
       if (virtualCdAudioRef.current) {
         virtualCdAudioRef.current.attach(emu);
         if (virtualCdIsoRef.current) {
@@ -979,7 +1346,7 @@ export function Player({ session, onExit }: PlayerProps) {
     } finally {
       setIsBusyAction(false);
     }
-  }, [bootPhase, game, osImage, showToast]);
+  }, [bootPhase, game, osImage, getLiveHdbBuffer, showToast]);
 
   const handleSwapCdrom = useCallback(async () => {
     const emu = emulatorRef.current;
@@ -1027,11 +1394,13 @@ export function Player({ session, onExit }: PlayerProps) {
     const emu = emulatorRef.current;
     if (!emu) return;
     if (isPaused) {
+      isPausedRef.current = false;
       await emu.run();
       setIsPaused(false);
       virtualCdAudioRef.current?.setVmPaused(false);
       showToast("▶️ 에뮬레이션 재개");
     } else {
+      isPausedRef.current = true;
       await emu.stop();
       setIsPaused(true);
       virtualCdAudioRef.current?.setVmPaused(true);
@@ -1112,29 +1481,19 @@ export function Player({ session, onExit }: PlayerProps) {
   }, [showToast]);
 
   const handleSafeExit = useCallback(async () => {
-    if (game && hasDDrive && bootPhase === "running") {
-      const hdbBuf = getLiveHdbBuffer();
-      if (hdbBuf) {
-        try {
-          const currentFiles = extractFat16DiskImage(hdbBuf);
-          const changed = diffVirtualFiles(initialFilesRef.current, currentFiles).filter(
-            (item) => item.relPath.toUpperCase() !== "AUTORUN.BAT",
-          );
-          if (changed.length > 0) {
-            const shouldSync = confirm(
-              `D: 드라이브에 변경/생성된 파일이 ${changed.length}개 있습니다.\n종료 전에 로컬 폴더에 동기화하시겠습니까?`,
-            );
-            if (shouldSync) {
-              await handleSyncSaves(false);
-            }
-          }
-        } catch {
-          // Proceed with exit
-        }
+    if (autoExitTimerRef.current) {
+      window.clearTimeout(autoExitTimerRef.current);
+      autoExitTimerRef.current = null;
+    }
+    if (game && hasDDriveRef.current && bootPhase === "running") {
+      try {
+        await flushAndSyncBeforeExit();
+      } catch {
+        // Proceed with exit even if sync fails
       }
     }
     onExit();
-  }, [game, hasDDrive, bootPhase, getLiveHdbBuffer, handleSyncSaves, onExit]);
+  }, [game, bootPhase, flushAndSyncBeforeExit, onExit]);
 
   return (
     <div class="game">
@@ -1160,7 +1519,11 @@ export function Player({ session, onExit }: PlayerProps) {
               class="game__header__item text-emerald-300"
               onClick={() => handleSyncSaves(false)}
               disabled={isBusyAction || bootPhase !== "running"}
-              title="D: 드라이브 세이브 파일을 로컬 폴더에 즉시 동기화"
+              title={
+                isGoogleDriveSession
+                  ? "D: 드라이브 세이브 파일을 Google Drive에 즉시 동기화"
+                  : "D: 드라이브 세이브 파일을 로컬 폴더에 즉시 동기화"
+              }
             >
               <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="size-5">
                 <path strokeLinecap="round" strokeLinejoin="round" d="M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" />
@@ -1328,7 +1691,11 @@ export function Player({ session, onExit }: PlayerProps) {
                 disabled={isBusyAction || bootPhase !== "running"}
               >
                 <span>💾</span>
-                <span>D: 드라이브 세이브 로컬 동기화</span>
+                <span>
+                  {isGoogleDriveSession
+                    ? "D: 드라이브 세이브 Drive 동기화"
+                    : "D: 드라이브 세이브 로컬 동기화"}
+                </span>
               </button>
               <button
                 type="button"
@@ -1526,7 +1893,7 @@ export function Player({ session, onExit }: PlayerProps) {
                 </div>
               )}
               <div class="text-[10px] text-gray-400 pt-0.5">
-                저장 후 좌측 <span class="text-emerald-300">↑ 동기화</span> 버튼으로 로컬 폴더에 반영하세요.
+                세이브는 자동 동기화되며, 수동 동기화는 좌측 <span class="text-emerald-300">↑</span> 버튼을 사용하세요.
               </div>
             </div>
             <button
@@ -1577,6 +1944,21 @@ export function Player({ session, onExit }: PlayerProps) {
                 런처로 돌아가기
               </button>
             </div>
+          </div>
+        )}
+
+        {/* Auto-Exit Banner when game process exits */}
+        {autoExitBanner && (
+          <div class="absolute bottom-6 left-1/2 -translate-x-1/2 z-30 flex items-center gap-3 px-4 py-2.5 rounded-xl bg-gray-900/95 border border-sky-500/50 shadow-2xl backdrop-blur text-xs text-gray-100">
+            <span class="animate-pulse text-sky-400">🚪</span>
+            <span>{autoExitBanner}</span>
+            <button
+              type="button"
+              onClick={cancelAutoExit}
+              class="px-2.5 py-1 rounded-md bg-gray-800 hover:bg-gray-700 border border-gray-600 text-[11px] font-semibold text-gray-200 transition-colors"
+            >
+              Windows에 머무르기
+            </button>
           </div>
         )}
 

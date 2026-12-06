@@ -766,6 +766,33 @@ export function localWindowsPlugin(customGamesDir?: string): Plugin {
         return;
       }
 
+      // GET /files-meta -> check whether any writable game/save file is newer than quick.v86state
+      if (action === "files-meta" && req.method === "GET") {
+        if (!fs.statSync(targetPath).isDirectory()) {
+          sendJson(res, 200, { snapshotMtimeMs: null, newerFiles: [] });
+          return;
+        }
+        const stateFile = path.join(targetPath, ".state", "quick.v86state");
+        const snapshotMtimeMs = fs.existsSync(stateFile) ? fs.statSync(stateFile).mtimeMs : null;
+        const newerFiles: string[] = [];
+        if (snapshotMtimeMs !== null) {
+          const allFiles = scanDirectoryFiles(targetPath);
+          for (const f of allFiles) {
+            const lower = f.relPath.toLowerCase();
+            if (lower === "autorun.bat") continue;
+            const ext = path.extname(lower);
+            if (ext === ".iso") continue;
+            if ((ext === ".img" || ext === ".vhd") && f.size > 4 * 1024 * 1024) continue;
+            const st = fs.statSync(f.absPath);
+            if (st.mtimeMs > snapshotMtimeMs + 2000) {
+              newerFiles.push(f.relPath);
+            }
+          }
+        }
+        sendJson(res, 200, { snapshotMtimeMs, newerFiles });
+        return;
+      }
+
       // GET /bundle -> pack writable game folder files (excluding large .iso/.img) for FAT16 D:
       if (action === "bundle" && req.method === "GET") {
         if (!fs.statSync(targetPath).isDirectory()) {

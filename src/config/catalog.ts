@@ -244,6 +244,21 @@ export async function loadLocalGameSnapshot(gameId: string): Promise<ArrayBuffer
   return res.arrayBuffer();
 }
 
+export async function checkLocalGameSnapshotFreshness(
+  gameId: string,
+): Promise<{ isStale: boolean; newerFiles: string[] }> {
+  try {
+    const encodedId = encodeURIComponent(gameId);
+    const res = await fetch(`/api/win-games/games/${encodedId}/files-meta`, { cache: "no-store" });
+    if (!res.ok) return { isStale: false, newerFiles: [] };
+    const data = (await res.json()) as { snapshotMtimeMs: number | null; newerFiles?: string[] };
+    const newerFiles = Array.isArray(data.newerFiles) ? data.newerFiles : [];
+    return { isStale: newerFiles.length > 0, newerFiles };
+  } catch {
+    return { isStale: false, newerFiles: [] };
+  }
+}
+
 export async function saveLocalOsSnapshot(
   osFileName: string,
   stateBuffer: ArrayBuffer,

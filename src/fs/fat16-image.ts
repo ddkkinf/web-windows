@@ -735,6 +735,408 @@ export interface ChangedFileItem {
   relPath: string;
   data: Uint8Array;
   status: "created" | "modified";
+  /** Fast FNV-1a 32-bit digest of `data` */
+  hash?: number;
+  writeTime?: number;
+  writeDate?: number;
+  firstCluster?: number;
+}
+
+export interface Fat16FileSignature {
+  origPath: string;
+  size: number;
+  hash: number;
+  writeTime?: number;
+  writeDate?: number;
+  firstCluster?: number;
+}
+
+const FAST_HASH_ALWAYS_MAX_BYTES = 2 * 1024 * 1024; // Always hash files <= 2MB (covers all save files even within 2s FAT timestamp granularity)
+
+function fnv1aUpdate(hash: number, data: Uint8Array): number {
+  let h = hash >>> 0;
+  for (let i = 0; i < data.byteLength; i++) {
+    h ^= data[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+export function computeBytesHash(data: Uint8Array): number {
+  return fnv1aUpdate(0x811c9dc5, data);
+}
+
+function isIgnoredSystemRelPath(upperRelPath: string): boolean {
+  return (
+    upperRelPath === "AUTORUN.BAT" ||
+    upperRelPath === ".__EXIT__" ||
+    upperRelPath.startsWith("RECYCLED/") ||
+    upperRelPath.startsWith("SYSTEM VOLUME INFORMATION/")
+  );
+}
+
+interface ParsedFat16Layout {
+  disk: Uint8Array;
+  dv: DataView;
+  bytesPerSector: number;
+  sectorsPerCluster: number;
+  fatOffset: number;
+  rootDirOffset: number;
+  rootDirSectors: number;
+  dataAreaOffset: number;
+  clusterBytes: number;
+}
+
+function parseFat16Layout(buffer: ArrayBuffer): ParsedFat16Layout | null {
+  const disk = new Uint8Array(buffer);
+  const dv = new DataView(buffer);
+  if (disk.byteLength < SECTOR_SIZE * 2) return null;
+
+  let partStartLba = 0;
+  const sig0 = dv.getUint16(510, true);
+  if (sig0 === 0xaa55) {
+    const pType = disk[446 + 4];
+    const pStart = dv.getUint32(446 + 8, true);
+    if (
+      (pType === 0x04 || pType === 0x06 || pType === 0x0e || pType === 0x0b || pType === 0x0c) &&
+      pStart > 0
+    ) {
+      partStartLba = pStart;
+    }
+  }
+
+  const bpbOff = partStartLba * SECTOR_SIZE;
+  if (bpbOff + SECTOR_SIZE > disk.byteLength) return null;
+
+  const bytesPerSector = dv.getUint16(bpbOff + 11, true) || 512;
+  const sectorsPerCluster = disk[bpbOff + 13];
+  const reservedSectors = dv.getUint16(bpbOff + 14, true);
+  const numFats = disk[bpbOff + 16];
+  const rootEntryCount = dv.getUint16(bpbOff + 17, true);
+  const sectorsPerFat16 = dv.getUint16(bpbOff + 22, true);
+
+  if (!sectorsPerCluster || !sectorsPerFat16 || !rootEntryCount) return null;
+
+  const rootDirSectors = Math.ceil((rootEntryCount * 32) / bytesPerSector);
+  const fatOffset = bpbOff + reservedSectors * bytesPerSector;
+  const rootDirOffset = fatOffset + numFats * sectorsPerFat16 * bytesPerSector;
+  const dataAreaOffset = rootDirOffset + rootDirSectors * bytesPerSector;
+  const clusterBytes = sectorsPerCluster * bytesPerSector;
+
+  return {
+    disk,
+    dv,
+    bytesPerSector,
+    sectorsPerCluster,
+    fatOffset,
+    rootDirOffset,
+    rootDirSectors,
+    dataAreaOffset,
+    clusterBytes,
+  };
+}
+
+function walkFat16Entries(
+  layout: ParsedFat16Layout,
+  onFile: (info: {
+    relPath: string;
+    firstCluster: number;
+    fileSize: number;
+    writeTime: number;
+    writeDate: number;
+    readBytes: () => Uint8Array;
+    hashBytes: () => number;
+  }) => void,
+): void {
+  const { disk, dv, fatOffset, rootDirOffset, rootDirSectors, bytesPerSector, dataAreaOffset, clusterBytes } =
+    layout;
+
+  function readFatEntry(cluster: number): number {
+    const off = fatOffset + cluster * 2;
+    if (off + 2 > disk.byteLength) return 0xffff;
+    return dv.getUint16(off, true);
+  }
+
+  function readClusterChain(startCluster: number, maxBytes?: number): Uint8Array {
+    if (startCluster < 2) return new Uint8Array(0);
+    const chunks: Uint8Array[] = [];
+    const visited = new Set<number>();
+    let cur = startCluster;
+    let total = 0;
+
+    while (cur >= 2 && cur < 0xfff8 && !visited.has(cur)) {
+      visited.add(cur);
+      const off = dataAreaOffset + (cur - 2) * clusterBytes;
+      if (off < 0 || off + clusterBytes > disk.byteLength) break;
+      chunks.push(disk.subarray(off, off + clusterBytes));
+      total += clusterBytes;
+      if (maxBytes !== undefined && total >= maxBytes) break;
+      cur = readFatEntry(cur);
+    }
+
+    const finalLen = maxBytes !== undefined ? Math.min(total, maxBytes) : total;
+    const out = new Uint8Array(finalLen);
+    let pos = 0;
+    for (const chunk of chunks) {
+      const take = Math.min(chunk.byteLength, finalLen - pos);
+      if (take <= 0) break;
+      out.set(chunk.subarray(0, take), pos);
+      pos += take;
+    }
+    return out;
+  }
+
+  function hashClusterChain(startCluster: number, fileSize: number): number {
+    if (startCluster < 2 || fileSize <= 0) return 0x811c9dc5;
+    let h = 0x811c9dc5;
+    const visited = new Set<number>();
+    let cur = startCluster;
+    let remaining = fileSize;
+
+    while (cur >= 2 && cur < 0xfff8 && remaining > 0 && !visited.has(cur)) {
+      visited.add(cur);
+      const off = dataAreaOffset + (cur - 2) * clusterBytes;
+      if (off < 0 || off + clusterBytes > disk.byteLength) break;
+      const take = Math.min(clusterBytes, remaining);
+      h = fnv1aUpdate(h, disk.subarray(off, off + take));
+      remaining -= take;
+      cur = readFatEntry(cur);
+    }
+    return h;
+  }
+
+  function walkDirectory(dirBytes: Uint8Array, prefix: string, depth: number): void {
+    if (depth > 32) return;
+    let lfnChunks: Array<{ seq: number; text: string }> = [];
+    let lfnExpectedChecksum = -1;
+
+    for (let off = 0; off + 32 <= dirBytes.byteLength; off += 32) {
+      const entry = dirBytes.subarray(off, off + 32);
+      const firstByte = entry[0];
+
+      if (firstByte === 0x00) break;
+      if (firstByte === 0xe5) {
+        lfnChunks = [];
+        lfnExpectedChecksum = -1;
+        continue;
+      }
+
+      const attr = entry[11];
+      if (attr === ATTR_LFN) {
+        const seq = firstByte & 0x1f;
+        const isFirst = (firstByte & 0x40) !== 0;
+        if (isFirst) {
+          lfnChunks = [];
+          lfnExpectedChecksum = entry[13];
+        }
+        if (entry[13] === lfnExpectedChecksum) {
+          lfnChunks.push({ seq, text: decodeLfnChunk(entry) });
+        } else {
+          lfnChunks = [];
+          lfnExpectedChecksum = -1;
+        }
+        continue;
+      }
+
+      if ((attr & ATTR_VOLUME_ID) !== 0) {
+        lfnChunks = [];
+        lfnExpectedChecksum = -1;
+        continue;
+      }
+
+      const short11 = entry.subarray(0, 11);
+      const shortName = decodeShortName(entry);
+      let fileName = shortName;
+      if (lfnChunks.length > 0 && lfnChecksum(short11) === lfnExpectedChecksum) {
+        lfnChunks.sort((a, b) => a.seq - b.seq);
+        const assembled = lfnChunks.map((c) => c.text).join("").trim();
+        if (assembled) fileName = assembled;
+      }
+      lfnChunks = [];
+      lfnExpectedChecksum = -1;
+
+      if (fileName === "." || fileName === "..") continue;
+
+      const entryDv = new DataView(entry.buffer, entry.byteOffset, 32);
+      const writeTime = entryDv.getUint16(22, true);
+      const writeDate = entryDv.getUint16(24, true);
+      const firstCluster = entryDv.getUint16(26, true);
+      const fileSize = entryDv.getUint32(28, true);
+      const relPath = prefix ? `${prefix}/${fileName}` : fileName;
+
+      if ((attr & ATTR_DIRECTORY) !== 0) {
+        const subDirBytes = readClusterChain(firstCluster);
+        walkDirectory(subDirBytes, relPath, depth + 1);
+      } else {
+        onFile({
+          relPath,
+          firstCluster,
+          fileSize,
+          writeTime,
+          writeDate,
+          readBytes: () => (fileSize > 0 ? readClusterChain(firstCluster, fileSize) : new Uint8Array(0)),
+          hashBytes: () => hashClusterChain(firstCluster, fileSize),
+        });
+      }
+    }
+  }
+
+  const rootBytes = disk.subarray(rootDirOffset, rootDirOffset + rootDirSectors * bytesPerSector);
+  walkDirectory(rootBytes, "", 0);
+}
+
+/**
+ * Build a lightweight baseline index directly from a FAT16 ArrayBuffer with zero file copying.
+ */
+export function buildFat16BaselineFromBuffer(buffer: ArrayBuffer): Map<string, Fat16FileSignature> {
+  const baseline = new Map<string, Fat16FileSignature>();
+  const layout = parseFat16Layout(buffer);
+  if (!layout) return baseline;
+
+  walkFat16Entries(layout, (info) => {
+    const upper = info.relPath.toUpperCase();
+    if (isIgnoredSystemRelPath(upper)) return;
+    baseline.set(upper, {
+      origPath: info.relPath,
+      size: info.fileSize,
+      // Skip hashing huge static assets (>2MB) at baseline capture; detect changes via metadata first
+      hash: info.fileSize <= FAST_HASH_ALWAYS_MAX_BYTES ? info.hashBytes() : -1,
+      writeTime: info.writeTime,
+      writeDate: info.writeDate,
+      firstCluster: info.firstCluster,
+    });
+  });
+
+  return baseline;
+}
+
+/**
+ * Build a lightweight baseline index from virtual file entries (used after packing a fresh FAT16 disk).
+ */
+export function buildFat16BaselineFromEntries(
+  entries: VirtualFileEntry[],
+  packedBuffer?: ArrayBuffer,
+): Map<string, Fat16FileSignature> {
+  if (packedBuffer) {
+    // Reading back from the freshly built buffer captures exact FAT16 writeTime/writeDate/firstCluster too!
+    const fromBuf = buildFat16BaselineFromBuffer(packedBuffer);
+    // Preserve exact original casing of relPath from source entries
+    const origCase = new Map<string, string>();
+    for (const e of entries) {
+      origCase.set(e.relPath.toUpperCase(), e.relPath);
+    }
+    for (const [upper, sig] of fromBuf.entries()) {
+      const orig = origCase.get(upper);
+      if (orig) sig.origPath = orig;
+    }
+    return fromBuf;
+  }
+
+  const baseline = new Map<string, Fat16FileSignature>();
+  for (const e of entries) {
+    const upper = e.relPath.toUpperCase();
+    if (isIgnoredSystemRelPath(upper)) continue;
+    baseline.set(upper, {
+      origPath: e.relPath,
+      size: e.data.byteLength,
+      hash: e.data.byteLength <= FAST_HASH_ALWAYS_MAX_BYTES ? computeBytesHash(e.data) : -1,
+    });
+  }
+  return baseline;
+}
+
+/**
+ * Fast, low-allocation diff of a live FAT16 ArrayBuffer against a baseline index.
+ * Also reports whether the game exit sentinel file (`.__EXIT__`) was written on D:.
+ */
+export function diffFat16BufferFast(
+  buffer: ArrayBuffer,
+  baseline: Map<string, Fat16FileSignature>,
+): { changed: ChangedFileItem[]; hasExitSentinel: boolean } {
+  const changed: ChangedFileItem[] = [];
+  let hasExitSentinel = false;
+  const layout = parseFat16Layout(buffer);
+  if (!layout) return { changed, hasExitSentinel };
+
+  walkFat16Entries(layout, (info) => {
+    const upper = info.relPath.toUpperCase();
+    if (upper === ".__EXIT__") {
+      hasExitSentinel = true;
+      return;
+    }
+    if (isIgnoredSystemRelPath(upper)) return;
+
+    const base = baseline.get(upper);
+    if (!base) {
+      const data = info.readBytes();
+      changed.push({
+        relPath: info.relPath,
+        data,
+        status: "created",
+        hash: computeBytesHash(data),
+        writeTime: info.writeTime,
+        writeDate: info.writeDate,
+        firstCluster: info.firstCluster,
+      });
+      return;
+    }
+
+    if (info.fileSize !== base.size) {
+      const data = info.readBytes();
+      changed.push({
+        relPath: base.origPath,
+        data,
+        status: "modified",
+        hash: computeBytesHash(data),
+        writeTime: info.writeTime,
+        writeDate: info.writeDate,
+        firstCluster: info.firstCluster,
+      });
+      return;
+    }
+
+    // For files <= 2MB (all save files), always verify content hash (handles 2-second DOS timestamp granularity)
+    if (info.fileSize <= FAST_HASH_ALWAYS_MAX_BYTES) {
+      const currentHash = info.hashBytes();
+      if (base.hash === -1 || currentHash !== base.hash) {
+        const data = info.readBytes();
+        changed.push({
+          relPath: base.origPath,
+          data,
+          status: "modified",
+          hash: currentHash,
+          writeTime: info.writeTime,
+          writeDate: info.writeDate,
+          firstCluster: info.firstCluster,
+        });
+      }
+      return;
+    }
+
+    // For huge files (> 2MB), check FAT metadata first to avoid scanning 300MB unnecessarily
+    const metaChanged =
+      (base.writeTime !== undefined && info.writeTime !== base.writeTime) ||
+      (base.writeDate !== undefined && info.writeDate !== base.writeDate) ||
+      (base.firstCluster !== undefined && info.firstCluster !== base.firstCluster);
+
+    if (metaChanged) {
+      const currentHash = info.hashBytes();
+      if (base.hash === -1 || currentHash !== base.hash) {
+        const data = info.readBytes();
+        changed.push({
+          relPath: base.origPath,
+          data,
+          status: "modified",
+          hash: currentHash,
+          writeTime: info.writeTime,
+          writeDate: info.writeDate,
+          firstCluster: info.firstCluster,
+        });
+      }
+    }
+  });
+
+  return { changed, hasExitSentinel };
 }
 
 /**
@@ -753,7 +1155,7 @@ export function diffVirtualFiles(
   for (const [relPath, data] of currentFiles.entries()) {
     const key = relPath.toUpperCase();
     // Skip Windows system junk folders if Windows creates RECYCLED / SYSTEM VOLUME INFORMATION on D:
-    if (key.startsWith("RECYCLED/") || key.startsWith("SYSTEM VOLUME INFORMATION/")) {
+    if (isIgnoredSystemRelPath(key)) {
       continue;
     }
 
