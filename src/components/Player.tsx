@@ -205,6 +205,14 @@ function buildExitAwareAutorunBat(gameEntry?: string, existingBatBytes?: Uint8Ar
   const exeFile = slashIdx > 0 ? normEntry.slice(slashIdx + 1) : normEntry;
   const batLines = [
     "@echo off",
+    "echo REGEDIT4>C:\\WINDOWS\\TEMP\\WW_ND.REG",
+    "echo [HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Control\\FileSystem]>>C:\\WINDOWS\\TEMP\\WW_ND.REG",
+    'echo "DisableLowDiskSpaceBroadcast"=dword:ffffffff>>C:\\WINDOWS\\TEMP\\WW_ND.REG',
+    "echo [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer]>>C:\\WINDOWS\\TEMP\\WW_ND.REG",
+    'echo "NoLowDiskSpaceChecks"=dword:00000001>>C:\\WINDOWS\\TEMP\\WW_ND.REG',
+    "echo [HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Applets\\Check Drive]>>C:\\WINDOWS\\TEMP\\WW_ND.REG",
+    'echo "Notify"=dword:00000000>>C:\\WINDOWS\\TEMP\\WW_ND.REG',
+    "regedit /s C:\\WINDOWS\\TEMP\\WW_ND.REG",
     "D:",
     subDir ? `cd \\${subDir}` : "cd \\",
     `C:\\WINDOWS\\COMMAND\\START.EXE /W ${exeFile}`,
@@ -858,7 +866,7 @@ export function Player({ session, onExit }: PlayerProps) {
 
             const hdbBuffer = buildFat16DiskImage(diskEntries, {
               volumeLabel: game.id.replace(/[^a-zA-Z0-9]/g, "").slice(0, 11) || "WINGAME",
-              extraFreeBytes: 8 * 1024 * 1024,
+              extraFreeBytes: 32 * 1024 * 1024,
             });
             baselineFilesRef.current = buildFat16BaselineFromEntries(entries, hdbBuffer);
             baselineReadyRef.current = true;
@@ -969,6 +977,9 @@ export function Player({ session, onExit }: PlayerProps) {
 
         instance = new V86(options);
         emulatorRef.current = instance;
+        if (import.meta.env.DEV) {
+          (window as any).__webWindowsEmu = instance;
+        }
 
         // Scale relative PS/2 mouse deltas with sub-pixel accumulation so Windows 98 cursor
         // speed feels natural on macOS trackpads and high-DPI mice.
@@ -1099,14 +1110,16 @@ export function Player({ session, onExit }: PlayerProps) {
           beginAutoExitRef.current("shutdown");
         });
 
-        instance.add_listener("screen-set-size", ([w, h]) => {
+        const onScreenResize = ([w, h]: [number, number, ...unknown[]]) => {
           if (cancelled) return;
           if (w > 0 && h > 0) {
             vmResolutionRef.current = { w, h };
             setVmResolution({ w, h });
             requestAnimationFrame(() => fitScreen(w, h));
           }
-        });
+        };
+        instance.add_listener("screen-set-size", onScreenResize);
+        instance.add_listener("screen-set-size-graphical" as any, onScreenResize);
 
         instance.add_listener("ide-write-end", (info: any) => {
           if (cancelled) return;
@@ -1154,6 +1167,9 @@ export function Player({ session, onExit }: PlayerProps) {
       }
       virtualCdIsoRef.current = null;
       delete (window as any).__webWindowsCdAudio;
+      if (import.meta.env.DEV) {
+        delete (window as any).__webWindowsEmu;
+      }
       if (instance) {
         try {
           instance.destroy();
